@@ -59,4 +59,15 @@ class AaServiceDiscoveryTest {
         assertEquals(0, widthMargin)
         assertEquals(0, heightMargin)
     }
+
+    @Test
+    fun `geely 1920x640 crops height to 440 and sizes content at 1920x640 (189 dpi)`() {
+        val (wm, hm) = AaServiceDiscovery.autoMargin(AaResolution.R1920X1080, carWidth = 1920, carHeight = 640)
+        assertEquals(0, wm)
+        assertEquals(440, hm)
+        val (cw, ch) = AaServiceDiscovery.contentSize(AaResolution.R1920X1080, wm, hm)
+        assertEquals(1920 to 640, cw to ch)
+        val dpi = (minOf(cw, ch) / 720f * 213).toInt().coerceIn(120, 320)
+        assertEquals(189, dpi)
+    }
 }

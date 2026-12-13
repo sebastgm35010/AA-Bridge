@@ -37,9 +37,9 @@ class CarVideoEncoder(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            // Keep keyframes frequent enough for fast decoder recovery and refresh idle frames every 50 ms.
+            // Keep keyframes frequent enough for fast decoder recovery without flooding CBR spikes on idle.
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 50_000L)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
         }
 
     fun start() {

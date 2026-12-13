@@ -195,26 +195,6 @@ object AaServiceDiscovery {
             defaultRes
         }
         val frameRate = if (AppSettings.frameRate(context) >= 60) FPS_60 else FPS_30
-        // Same principle as Custom resolution above: a manually-set DPI is
-        // still the owner's explicit choice, honoured in preview too --
-        // only the *auto* case gets overridden with the phone's own density.
-        val density = if (preview && AppSettings.videoDpiAuto(context)) {
-            context.resources.displayMetrics.densityDpi
-        } else {
-            AppSettings.videoDpi(context, resolution.width, resolution.height)
-        }
-        // Advertise the touchscreen at the CONTENT size, not the full video
-        // frame -- confirmed from mrmees/open-android-auto's own docs
-        // (docs/video-resolution.md, GPL-3.0, facts only): "Touches in the
-        // content region map to full AA coordinate space (0-remoteWidth x
-        // 0-remoteHeight)", where remoteWidth/Height are the content
-        // dimensions, not the margin-padded frame. AaCarPresentation/
-        // AaPreviewActivity now map touch events into that same content
-        // space (see their own comment), so this has to match or AA
-        // misinterprets the range -- this was advertising the full frame
-        // size while touch was sent in full-frame coords too, which is
-        // internally consistent but wrong per the protocol: AA was always
-        // expecting content-space coordinates on the wire.
         // Auto-crop margin and FILL mode both solve the same 16:9-vs-car-panel
         // aspect mismatch, in conflicting ways: the margin asks AA to
         // pre-crop its own video, while FILL then crops our already-cropped
@@ -225,14 +205,27 @@ object AaServiceDiscovery {
         val (widthMargin, heightMargin) = if (AppSettings.aaAutoCrop(context) && AppSettings.aaFillMode(context) == AppSettings.AaFillMode.FIT) {
             autoMargin(resolution, dev.caraalink.link.CarScreenInfo.width, dev.caraalink.link.CarScreenInfo.height)
         } else 0 to 0
+        val (touchWidth, touchHeight) = contentSize(resolution, widthMargin, heightMargin)
+        // Compute auto-DPI from the actual visible content box (e.g. 1920x640 on
+        // Geely after 440px crop), not the uncropped 1920x1080 frame -- using
+        // 1080 gave 319 dpi on a 640px height (~321dp tall), zooming AA's UI
+        // ~2x too big, whereas 640px uses 189 dpi (~542dp tall, matching CarDisplay).
+        val density = if (preview && AppSettings.videoDpiAuto(context)) {
+            context.resources.displayMetrics.densityDpi
+        } else {
+            AppSettings.videoDpi(context, touchWidth, touchHeight)
+        }
         return Config(
             resolution = resolution, frameRate = frameRate, density = density,
-            touchWidth = (resolution.width - widthMargin).coerceAtLeast(1),
-            touchHeight = (resolution.height - heightMargin).coerceAtLeast(1),
+            touchWidth = touchWidth,
+            touchHeight = touchHeight,
             widthMargin = widthMargin, heightMargin = heightMargin,
             phoneMediaAudio = AppSettings.aaAudioRoute(context) == AppSettings.AaAudioRoute.PHONE_DIRECT,
         )
     }
+
+    internal fun contentSize(resolution: AaResolution, widthMargin: Int, heightMargin: Int): Pair<Int, Int> =
+        (resolution.width - widthMargin).coerceAtLeast(1) to (resolution.height - heightMargin).coerceAtLeast(1)
 
     /**
      * Crops [resolution]'s content area down to the car's real aspect ratio,

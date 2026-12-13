@@ -1,11 +1,18 @@
 package dev.caraalink.link
 
 import dev.caraalink.video.CarScreen
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarSessionWatchdogTest {
+
+    @Test
+    fun safeBitrateLeavesCbrHeadroomUnderCarbitLimit() {
+        assertEquals(3_565_158, CarSession.safeEncoderBitrate(carBitRate = 4_194_304, userBitRateKbps = 6_000))
+        assertEquals(4_000_000, CarSession.safeEncoderBitrate(carBitRate = 0, userBitRateKbps = 4_000))
+    }
 
     @Test
     fun releasedOrClosedNeverReopensByItself() {

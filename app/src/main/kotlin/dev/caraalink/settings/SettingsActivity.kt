@@ -27,9 +27,13 @@ class SettingsActivity : AppCompatActivity() {
         private val videoSettingKeys = setOf(
             "car_orientation", "video_resolution_mode", "video_resolution_custom_width",
             "video_resolution_custom_height", "video_frame_rate", "video_dpi_auto", "video_dpi_manual",
-            "aa_auto_crop", "video_downscale_720p",
+            "aa_auto_crop", "aa_fill_mode", "video_downscale_720p",
         )
-        private val prefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        private val prefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+            if (key != null) {
+                dev.caraalink.diagnostics.DiagnosticLogger(requireContext(), "settings")
+                    .log("changed $key=${prefs.all[key]}")
+            }
             if (key in videoSettingKeys) {
                 updateDpiSummary()
                 val reconnect = dev.caraalink.aa.AaReconnectBus.onVideoSettingsChanged

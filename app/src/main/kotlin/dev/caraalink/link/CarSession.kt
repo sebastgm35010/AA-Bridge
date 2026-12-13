@@ -63,6 +63,8 @@ class CarSession(
     private var frameRequests = 0L
     private var pendingRequests = 0
     private var waitingForKey = true
+    @Volatile private var lastFrameRequestAtMs = 0L
+    private var pullStallLoggedAtSec = 0L
 
     fun start(): Boolean {
         val accessory = accessory ?: return false
@@ -277,8 +279,18 @@ class CarSession(
     /** One line per watchdog tick so a drive log shows the rate at every stage. */
     private fun logStats() {
         val (req, sent, enc) = statsAt
-        logger.log("stats 5s: requests=${frameRequests - req} sent=${framesSent - sent} encoded=${framesEncoded - enc} " +
+        val dReq = frameRequests - req
+        logger.log("stats 5s: requests=$dReq sent=${framesSent - sent} encoded=${framesEncoded - enc} " +
             "queued=${pullQueue.size} pending=$pendingRequests | ${dev.caraalink.diagnostics.PerfStats.summary()}")
+        if (dataStream != null && dReq == 0L && lastFrameRequestAtMs > 0L) {
+            val stalledSec = (SystemClock.elapsedRealtime() - lastFrameRequestAtMs) / 1000L
+            if (stalledSec >= 10L && stalledSec / 10L > pullStallLoggedAtSec) {
+                pullStallLoggedAtSec = stalledSec / 10L
+                logger.log("pull stream stalled (${stalledSec}s with 0 requests from head unit)")
+            }
+        } else {
+            pullStallLoggedAtSec = 0L
+        }
         statsAt = Triple(frameRequests, framesSent, framesEncoded)
     }
 
@@ -412,9 +424,12 @@ class CarSession(
         this.config = config
         CarScreenInfo.update(config.width, config.height)
         val fps = if (config.wantFps > 0) config.wantFps else 30
-        // The car's own request, clamped to safe bounds for both phone encoder and Geely decoder.
-        val rawBitRate = if (config.bitRate > 0) config.bitRate else dev.caraalink.settings.AppSettings.videoBitrateKbps(context) * 1000
-        val bitRate = rawBitRate.coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)
+        // Keep ~15% CBR headroom under the head unit's target so hardware encoder spikes (e.g. QTI 5.5-6.6 Mbps)
+        // don't exceed CarbitLink's decoder/USB cap (~4.19 Mbps).
+        val bitRate = safeEncoderBitrate(
+            carBitRate = config.bitRate,
+            userBitRateKbps = dev.caraalink.settings.AppSettings.videoBitrateKbps(context),
+        )
         // The dongle re-sends this CONFIG_CAPTURE control message on its own
         // periodically -- not just on an actual resolution/orientation change
         // -- confirmed from a real log: it showed up twice (~9s apart) during
@@ -487,6 +502,8 @@ class CarSession(
             waitingForKey = true
             pendingRequests = 0
             pullQueue.clear()
+            lastFrameRequestAtMs = SystemClock.elapsedRealtime()
+            pullStallLoggedAtSec = 0L
         }
         logger.log("data stream open; encoded so far=$framesEncoded, requesting keyframe")
         ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.STREAMING) }
@@ -501,18 +518,33 @@ class CarSession(
 
     override fun onFrameRequested(stream: MirrorStream) {
         frameRequests++
+        val now = SystemClock.elapsedRealtime()
+        val gapMs = if (lastFrameRequestAtMs > 0L) now - lastFrameRequestAtMs else 0L
+        lastFrameRequestAtMs = now
         if (frameRequests <= 3 || frameRequests % 100 == 0L) logger.log("frame request #$frameRequests (queued=${pullQueue.size})")
-        synchronized(frameLock) {
-            // CarbitLink waits up to 200 ms for the encoder instead of answering "none",
-            // so hold the request and answer when the next frame lands.
-            val next = pullQueue.poll()
-            if (next == null) {
+        val requestFreshKey = synchronized(frameLock) {
+            if (gapMs >= PULL_RESUME_KEYFRAME_MS) {
+                // Head unit resumed pulling after a long pause; force SPS/PPS + IDR so its decoder recovers immediately.
+                pullQueue.clear()
+                waitingForKey = true
+                configSent = false
                 pendingRequests++
                 scheduleStarvationCheck(stream)
-                return
+                true
+            } else {
+                // CarbitLink waits up to 200 ms for the encoder instead of answering "none",
+                // so hold the request and answer when the next frame lands.
+                val next = pullQueue.poll()
+                if (next == null) {
+                    pendingRequests++
+                    scheduleStarvationCheck(stream)
+                } else {
+                    sendFrameLocked(stream, next)
+                }
+                false
             }
-            sendFrameLocked(stream, next)
         }
+        if (requestFreshKey) encoder?.requestKeyFrame(force = true)
     }
 
     private val watchdog = android.os.Handler(android.os.Looper.getMainLooper())
@@ -562,10 +594,12 @@ class CarSession(
             if (waitingForKey) {
                 if (!isKey) {
                     dev.caraalink.diagnostics.PerfStats.mirrorFramesDropped++
-                    encoder?.requestKeyFrame()
+                    // Only nudge the encoder for an IDR if a car pull could consume it; avoid an IDR flood when stopped.
+                    if (pullQueue.isEmpty()) encoder?.requestKeyFrame()
                     return
                 }
                 waitingForKey = false
+                configSent = false
             }
             if (pull) {
                 if (pendingRequests > 0) {
@@ -575,9 +609,10 @@ class CarSession(
                 }
                 if (pullQueue.size >= MAX_PULL_QUEUE) {
                     // Every later P-frame references this dropped one, so hold them all until a keyframe.
-                    if (!isKey) { waitingForKey = true; encoder?.requestKeyFrame(); return }
+                    if (!isKey) { waitingForKey = true; return }
                     dev.caraalink.diagnostics.PerfStats.mirrorFramesDropped += pullQueue.size
                     pullQueue.clear()
+                    configSent = false
                 }
                 pullQueue.add(data)
                 return
@@ -596,6 +631,7 @@ class CarSession(
         private const val MAX_PULL_QUEUE = 2
         private const val MIN_VIDEO_BITRATE = 2_000_000
         private const val MAX_VIDEO_BITRATE = 8_000_000
+        private const val PULL_RESUME_KEYFRAME_MS = 3_000L
         private const val ENCODER_STALL_MS = 200L
         /** A frame queued longer than this means the car fell behind: skip ahead to a fresh keyframe. */
         private const val MAX_PUSH_LAG_MS = 150L
@@ -608,6 +644,14 @@ class CarSession(
         private const val NOT_RESPONDING_RETRY_MS = 5_000L
 
         private const val LOST_SERVER_MS = 30_000L
+
+        internal fun safeEncoderBitrate(carBitRate: Int, userBitRateKbps: Int): Int {
+            if (carBitRate > 0) {
+                val capped = (carBitRate * 85L / 100L).toInt()
+                return capped.coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)
+            }
+            return (userBitRateKbps * 1000).coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)
+        }
 
         /** Automatic reopens (restarts, retries, polls) must not undo an unplug or a deliberate exit. */
         internal fun mayAutoOpenAa(released: Boolean, screen: CarScreen): Boolean =

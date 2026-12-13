@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.alimorgaan.aabridge"
         minSdk = 29
         targetSdk = 34
-        versionCode = 8
-        versionName = "1.3.0-geely"
+        versionCode = 9
+        versionName = "1.3.1-geely"
         buildConfigField("String", "GIT_SHA", "\"${gitSha()}\"")
     }
 
