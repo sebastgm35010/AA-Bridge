@@ -100,8 +100,9 @@ class AaPreviewActivity : Activity() {
                 dec.start(holder.surface)
                 decoder = dec
 
+                val aaHost = dev.caraalink.settings.AppSettings.aaServerHost(this@AaPreviewActivity)
                 val target = AaSessionProbe.active
-                    ?: AaSessionProbe(this@AaPreviewActivity, AaSessionProbe.Config(preview = true))
+                    ?: AaSessionProbe(this@AaPreviewActivity, AaSessionProbe.Config(host = aaHost, preview = true))
                 target.attachVideoSink { ts, nal -> decoder?.feed(ts, nal) }
                 probe = target
                 if (AaSessionProbe.active == null) target.start()

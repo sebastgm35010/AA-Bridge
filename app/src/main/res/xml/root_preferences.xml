@@ -90,6 +90,21 @@
             android:title="Auto-crop to car screen shape"
             android:summary="Computes the AA video crop automatically from this car's real screen size, instead of a plain letterbox. Turn off if the picture looks worse than Fit/Fill alone."
             android:defaultValue="true" />
+        <EditTextPreference
+            android:key="aa_server_host"
+            android:title="AA Head Unit Server IP"
+            android:summary="127.0.0.1 for local phone, or main phone IP (Hotspot/Tailscale) for Dongle Mode"
+            android:defaultValue="127.0.0.1" />
+        <EditTextPreference
+            android:key="dongle_ssid"
+            android:title="Dongle Wi-Fi SSID"
+            android:summary="Hotspot network name exposed when Dongle Mode is active"
+            android:defaultValue="Geely-AA" />
+        <EditTextPreference
+            android:key="dongle_password"
+            android:title="Dongle Wi-Fi Password"
+            android:summary="WPA2 password for Dongle Wi-Fi (min 8 characters)"
+            android:defaultValue="geely2024" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="Connection">

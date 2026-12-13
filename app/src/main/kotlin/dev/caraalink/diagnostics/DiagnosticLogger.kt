@@ -83,22 +83,31 @@ class DiagnosticLogger(private val context: Context, private val tag: String) {
     }
 
     /**
-     * Copies [file] into the public Downloads collection via MediaStore --
-     * no WRITE_EXTERNAL_STORAGE permission needed (scoped storage, API 29+,
-     * same as this app's minSdk), and unlike the share-sheet export this
-     * lands directly in the Downloads app/folder with nothing further to
-     * tap. Returns the saved file's display name, or null on failure.
+     * Copies [file] into the public Downloads collection via MediaStore on
+     * API 29+ (no WRITE_EXTERNAL_STORAGE permission needed), or directly
+     * into the public Downloads directory on Android 9 (API 28). Returns
+     * the saved file's display name, or null on failure.
      */
     fun saveToDownloads(file: File): String? {
         val name = "AABridge-${file.name}"
-        val resolver = context.contentResolver
-        val values = android.content.ContentValues().apply {
-            put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
-            put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+            }
+            val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+            return runCatching {
+                resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                name
+            }.getOrNull()
         }
-        val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
         return runCatching {
-            resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+            @Suppress("DEPRECATION")
+            val downloads = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+            downloads.mkdirs()
+            val dest = File(downloads, name)
+            file.inputStream().use { input -> dest.outputStream().use { output -> input.copyTo(output) } }
             name
         }.getOrNull()
     }

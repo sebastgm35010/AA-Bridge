@@ -22,10 +22,13 @@ object CarProfiles {
         "video_resolution_custom_height",
         "video_frame_rate",
         "video_bitrate_kbps",
+        "video_downscale_720p",
         "video_dpi_auto",
         "video_dpi_manual",
+        "aa_auto_crop",
         "aa_fill_mode",
         "aa_audio_route",
+        "aa_server_host",
     )
 
     private fun store(context: Context) = context.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)

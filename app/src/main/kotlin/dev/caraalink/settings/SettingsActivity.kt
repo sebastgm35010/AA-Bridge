@@ -26,8 +26,8 @@ class SettingsActivity : AppCompatActivity() {
         // which CarSession arms dev.caraalink.aa.AaReconnectBus to do.
         private val videoSettingKeys = setOf(
             "car_orientation", "video_resolution_mode", "video_resolution_custom_width",
-            "video_resolution_custom_height", "video_frame_rate", "video_dpi_auto", "video_dpi_manual",
-            "aa_auto_crop", "video_downscale_720p",
+            "video_resolution_custom_height", "video_frame_rate", "video_bitrate_kbps", "video_dpi_auto", "video_dpi_manual",
+            "aa_auto_crop", "video_downscale_720p", "aa_server_host",
         )
         private val prefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key in videoSettingKeys) {
@@ -135,6 +135,8 @@ class SettingsActivity : AppCompatActivity() {
                 "Scale density to the chosen resolution (currently sending density=${config.density})"
             findPreference<Preference>("video_dpi_manual")?.summary =
                 "Only used when auto-detect is off (currently sending density=${config.density})"
+            findPreference<Preference>("aa_server_host")?.summary =
+                "Currently connecting to ${dev.caraalink.settings.AppSettings.aaServerHost(context)}:5277 (127.0.0.1 = local, or main phone IP for Dongle Mode)"
         }
     }
 }

@@ -26,4 +26,92 @@ class LinkPolicyTest {
         assertEquals(dev.caraalink.connection.WirelessPhase.FAILED, UsbLinkForegroundService.afterFailedAttempt(reconnectUntil = 120_000, now = 120_001))
         assertEquals(dev.caraalink.connection.WirelessPhase.FAILED, UsbLinkForegroundService.afterFailedAttempt(reconnectUntil = 0, now = 5_000))
     }
+
+    @Test
+    fun ignoresDuplicateAttachOnlyWhileCableSessionIsHealthy() {
+        val streamingCable = ConnectionSnapshot(phase = ConnectionPhase.STREAMING, link = CarLink.CABLE)
+        val attachedCable = ConnectionSnapshot(phase = ConnectionPhase.ATTACHED, link = CarLink.CABLE)
+
+        assertTrue(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                sameAccessory = true,
+                detachedSinceAttach = false,
+                snapshot = streamingCable,
+                sessionAgeMs = 500L,
+            ),
+        )
+        assertTrue(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                sameAccessory = true,
+                detachedSinceAttach = false,
+                snapshot = streamingCable,
+                sessionAgeMs = 60_000L,
+            ),
+        )
+        assertTrue(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                sameAccessory = true,
+                detachedSinceAttach = false,
+                snapshot = attachedCable,
+                sessionAgeMs = 500L,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                sameAccessory = true,
+                detachedSinceAttach = false,
+                snapshot = attachedCable,
+                sessionAgeMs = 5_000L,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                sameAccessory = true,
+                detachedSinceAttach = true,
+                snapshot = streamingCable,
+                sessionAgeMs = 500L,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = false,
+                sameAccessory = true,
+                detachedSinceAttach = false,
+                snapshot = streamingCable,
+                sessionAgeMs = 500L,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                sameAccessory = false,
+                detachedSinceAttach = false,
+                snapshot = streamingCable,
+                sessionAgeMs = 500L,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                sameAccessory = true,
+                detachedSinceAttach = false,
+                snapshot = streamingCable.copy(link = CarLink.WIRELESS),
+                sessionAgeMs = 500L,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                sameAccessory = true,
+                detachedSinceAttach = false,
+                snapshot = error.copy(link = CarLink.CABLE),
+                sessionAgeMs = 500L,
+            ),
+        )
+    }
 }

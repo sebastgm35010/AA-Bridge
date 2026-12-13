@@ -75,6 +75,8 @@ class UsbLinkForegroundService : Service() {
     private var transportReconnectAttempts = 0
     private var transportReconnectRunnable: Runnable? = null
     private var stopping = false
+    private var accessoryDetached = false
+    private var sessionStartedAtMs = 0L
 
     private val wirelessLog by lazy { DiagnosticLogger(this, "wireless") }
     private val phoneLog by lazy { DiagnosticLogger(this, "phone") }
@@ -105,6 +107,9 @@ class UsbLinkForegroundService : Service() {
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             Log.i(TAG, "USB_ACCESSORY_DETACHED -- stopping in 30s unless reattached")
+            accessoryDetached = true
+            transportReconnectRunnable?.let { handler.removeCallbacks(it) }
+            transportReconnectRunnable = null
             detachStopRunnable?.let { handler.removeCallbacks(it) }
             val runnable = Runnable {
                 Log.i(TAG, "detachStopRunnable: still unplugged after 30s, stopping")
@@ -147,7 +152,7 @@ class UsbLinkForegroundService : Service() {
             ACTION_START_SESSION -> {
                 // A replug while this service still holds a cable is the same drive, not a fresh connection.
                 val fresh = pendingAccessory == null
-                handleStart(intent) { accessory -> beginSession(accessory, fresh) }
+                handleStart(intent, ignoreDuplicateSession = true) { accessory -> beginSession(accessory, fresh) }
             }
             ACTION_START_WIRELESS -> {
                 val address = intent.getStringExtra(EXTRA_CAR_ADDRESS)
@@ -164,14 +169,45 @@ class UsbLinkForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun handleStart(intent: Intent, begin: (UsbAccessory) -> Unit) {
+    private fun handleStart(
+        intent: Intent,
+        ignoreDuplicateSession: Boolean = false,
+        begin: (UsbAccessory) -> Unit,
+    ) {
+        @Suppress("DEPRECATION")
         val accessory = intent.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY)
         if (accessory == null) {
             Log.w(TAG, "handleStart: ${intent.action} with no EXTRA_ACCESSORY")
             return
         }
+        val sameAccessory = pendingAccessory != null && pendingAccessory == accessory
+        val sessionAgeMs = android.os.SystemClock.elapsedRealtime() - sessionStartedAtMs
+        if (ignoreDuplicateSession && shouldIgnoreDuplicateAttach(
+                hasActiveSession = session != null,
+                sameAccessory = sameAccessory,
+                detachedSinceAttach = accessoryDetached,
+                snapshot = ConnectionStateHolder.snapshot,
+                sessionAgeMs = sessionAgeMs,
+            )
+        ) {
+            Log.i(
+                TAG,
+                "handleStart: ignoring duplicate attach for ${accessory.manufacturer}/${accessory.model} " +
+                    "(phase=${ConnectionStateHolder.snapshot.phase}, ageMs=$sessionAgeMs)",
+            )
+            detachStopRunnable?.let { handler.removeCallbacks(it) }
+            detachStopRunnable = null
+            stopping = false
+            try {
+                startForegroundWithMic()
+            } catch (e: SecurityException) {
+                Log.w(TAG, "startForeground(connectedDevice) refused on duplicate attach", e)
+            }
+            return
+        }
         Log.i(TAG, "handleStart: ${intent.action} with accessory=${accessory.manufacturer}/${accessory.model}")
         pendingAccessory = accessory
+        accessoryDetached = false
         // The cable wins: drop any wireless search before the cable session starts.
         closeWireless(disconnect = true)
         detachStopRunnable?.let { handler.removeCallbacks(it) }
@@ -243,13 +279,16 @@ class UsbLinkForegroundService : Service() {
                 // A replaced session's end must not stop the service under the new one.
                 if (session !== s) return@post
                 session = null
-                if (!stopping && isTransportIoFailure(reason) && pendingAccessory != null) {
+                if (!stopping && !accessoryDetached && isTransportIoFailure(reason) && pendingAccessory != null) {
                     scheduleTransportReconnect()
+                } else if (accessoryDetached && detachStopRunnable != null) {
+                    Log.i(TAG, "session ended after USB_ACCESSORY_DETACHED -- waiting for reattach or detach timer")
                 } else {
                     stopSelfCleanly()
                 }
             }
         }
+        sessionStartedAtMs = android.os.SystemClock.elapsedRealtime()
         session = s
         if (!s.start()) {
             ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.ERROR, lastError = "openAccessory() returned null") }
@@ -263,8 +302,10 @@ class UsbLinkForegroundService : Service() {
             // accessory physically came back ~4s later. Route through the
             // same retry path as a transport read/write failure instead of
             // giving up on the first miss.
-            if (!stopping && pendingAccessory != null) {
+            if (!stopping && !accessoryDetached && pendingAccessory != null) {
                 scheduleTransportReconnect()
+            } else if (accessoryDetached && detachStopRunnable != null) {
+                Log.i(TAG, "openAccessory() failed after USB_ACCESSORY_DETACHED -- waiting for reattach or detach timer")
             } else {
                 stopSelfCleanly()
             }
@@ -315,6 +356,11 @@ class UsbLinkForegroundService : Service() {
      */
     private fun startForegroundWithMic(wireless: Boolean = false) {
         val notification = buildNotification(ConnectionStateHolder.snapshot)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            phoneLog.log("service started (pre-Q)")
+            startForeground(NOTIFICATION_ID, notification)
+            return
+        }
         val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
         // Wi-Fi Direct scans count as location access up to Android 12, so a reconnect mid-drive needs this type.
         val location = if (wireless && needsLocationForWifiDirect() && hasFineLocation()) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
@@ -549,7 +595,7 @@ class UsbLinkForegroundService : Service() {
         Log.i(TAG, "scheduleTransportReconnect: attempt $transportReconnectAttempts in ${delayMs}ms")
         val runnable = Runnable {
             transportReconnectRunnable = null
-            if (!stopping) beginSession(accessory)
+            if (!stopping && !accessoryDetached) beginSession(accessory)
         }
         transportReconnectRunnable = runnable
         handler.postDelayed(runnable, delayMs)
@@ -571,6 +617,9 @@ class UsbLinkForegroundService : Service() {
     private fun cleanUp() {
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectRunnable = null
+        accessoryDetached = false
+        sessionStartedAtMs = 0L
+        pendingAccessory = null
         closeWireless(disconnect = true)
         session?.stop()
         session = null
@@ -668,6 +717,7 @@ class UsbLinkForegroundService : Service() {
         private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val RECONNECT_WINDOW_MS = 120_000L
         private const val HELLO_WAIT_MS = 3_000L
+        internal const val DUPLICATE_ATTACH_DEBOUNCE_MS = 4_000L
 
         const val ACTION_START_SNIFFER = "dev.caraalink.service.action.START_SNIFFER"
         const val ACTION_START_ADB_PROBE = "dev.caraalink.service.action.START_ADB_PROBE"
@@ -680,6 +730,26 @@ class UsbLinkForegroundService : Service() {
         /** Null keeps trying: inside the mid-drive window a failed attempt goes back to scanning. */
         internal fun afterFailedAttempt(reconnectUntil: Long, now: Long): WirelessPhase? =
             if (now < reconnectUntil) null else WirelessPhase.FAILED
+
+        /**
+         * Avoids tearing down a live or mid-handshake cable session on duplicate USB_ACCESSORY_ATTACHED
+         * bursts while still letting genuine replugs or wedged handshakes (>4s) restart cleanly.
+         */
+        internal fun shouldIgnoreDuplicateAttach(
+            hasActiveSession: Boolean,
+            sameAccessory: Boolean,
+            detachedSinceAttach: Boolean,
+            snapshot: ConnectionSnapshot,
+            sessionAgeMs: Long,
+        ): Boolean {
+            if (!hasActiveSession || !sameAccessory || detachedSinceAttach) return false
+            if (snapshot.link != CarLink.CABLE) return false
+            return when (snapshot.phase) {
+                ConnectionPhase.STREAMING -> true
+                ConnectionPhase.ATTACHED -> sessionAgeMs in 0L until DUPLICATE_ATTACH_DEBOUNCE_MS
+                else -> false
+            }
+        }
 
         const val ACTION_START_WIRELESS = "dev.caraalink.service.action.START_WIRELESS"
         const val EXTRA_CAR_ADDRESS = "car_address"

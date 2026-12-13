@@ -125,7 +125,7 @@ fun NearbyCarsScreen(onBack: () -> Unit, onConnecting: () -> Unit) {
                     body = stringResource(R.string.home_wifi_off_body),
                     button = stringResource(R.string.home_wifi_settings),
                     amber = true,
-                ) { context.startActivity(Intent(Settings.Panel.ACTION_WIFI)) }
+                ) { context.startActivity(wifiSettingsIntent()) }
                 else -> {
                     Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)

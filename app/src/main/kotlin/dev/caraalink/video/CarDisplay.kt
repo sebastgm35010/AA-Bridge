@@ -21,6 +21,7 @@ import android.view.WindowManager
 class CarDisplay(
     private val context: Context,
     private val onOpenAa: () -> Unit,
+    private var hubActions: CarHubActions = CarHubActions(onOpenLocalAa = onOpenAa),
 ) {
     enum class Mode { STATUS, AA }
 
@@ -33,7 +34,19 @@ class CarDisplay(
     /** Last status screen shown; stays put while Android Auto is on screen. */
     @Volatile var screen = CarScreen.STARTING
         private set
+    @Volatile var hubState = CarHubState()
+        private set
     private var touchDownAt = 0L
+
+    fun setHubActions(actions: CarHubActions) {
+        hubActions = actions
+    }
+
+    fun updateHubState(state: CarHubState) = main.post {
+        val changed = hubState != state
+        hubState = state
+        if (changed && mode == Mode.STATUS) showCurrent()
+    }
 
     /** Point the car display at a (new) encoder surface of [w]x[h]. */
     fun attach(surface: Surface, w: Int, h: Int) = main.post {
@@ -50,8 +63,9 @@ class CarDisplay(
         showCurrent()
     }
 
-    fun showStatus(screen: CarScreen) = main.post {
+    fun showStatus(screen: CarScreen, state: CarHubState? = null) = main.post {
         this.screen = screen
+        if (state != null) this.hubState = state
         mode = Mode.STATUS
         showCurrent()
     }
@@ -92,7 +106,14 @@ class CarDisplay(
                 mode == Mode.AA && aaVideoSize != null -> aaPresentation(display)
                 else -> {
                     mode = Mode.STATUS
-                    CarStatusPresentation(context, display, screen, onOpenAa)
+                    CarStatusPresentation(
+                        context = context,
+                        display = display,
+                        screen = screen,
+                        onOpenAa = onOpenAa,
+                        hubState = hubState,
+                        hubActions = hubActions,
+                    )
                 }
             }.also { it.show() }
         } catch (e: WindowManager.InvalidDisplayException) {

@@ -3,6 +3,7 @@ package dev.caraalink.video
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -28,21 +29,36 @@ class CarVideoEncoder(
     lateinit var inputSurface: Surface
         private set
     @Volatile private var released = false
+    @Volatile private var lastKeyFrameRequestAt = 0L
 
     fun start() {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+        fun baseFormat(): MediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            // CarbitLink's values: a keyframe every 3 s, and repeats only on a screen static for 100 ms.
-            // Repeating every frame interval can slip copies between AA's frames and overflow the pull queue.
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
+            // 2s I-frame interval + 10fps idle repeat avoids encoder burst spikes while still recovering quickly.
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+        }
+        val format = baseFormat().apply {
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
             // 1920-wide frames exceed Level 3.1. QDLink 1.9.8 switches to 4.0 there too.
             val level = if (maxOf(width, height) >= 1920) MediaCodecInfo.CodecProfileLevel.AVCLevel4 else MediaCodecInfo.CodecProfileLevel.AVCLevel31
             setInteger(MediaFormat.KEY_LEVEL, level)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            runCatching {
+                val encCaps = codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).encoderCapabilities
+                if (encCaps?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true) {
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                runCatching {
+                    codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                        .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                }.getOrDefault(false)
+            ) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
             // No KEY_PRIORITY / KEY_OPERATING_RATE / QTI low-latency: 1.2.0 added them and two users' encoders
             // then never output a frame, so the car hung on initializing. 1.1.1 ran without them.
         }
@@ -82,10 +98,9 @@ class CarVideoEncoder(
         } catch (e: Exception) {
             // Some encoders reject the baseline/level/low-latency hints; retry plain.
             log("encoder configure with hints failed, retrying plain: $e")
-            listOf(MediaFormat.KEY_PROFILE, MediaFormat.KEY_LEVEL, MediaFormat.KEY_LOW_LATENCY).forEach { format.removeKey(it) }
             codec.reset()
             codec.setCallback(callback, handler)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.configure(baseFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
         inputSurface = codec.createInputSurface()
         codec.start()
@@ -94,6 +109,9 @@ class CarVideoEncoder(
 
     fun requestKeyFrame() {
         if (released) return
+        val now = System.currentTimeMillis()
+        if (now - lastKeyFrameRequestAt < 700L) return
+        lastKeyFrameRequestAt = now
         runCatching { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
     }
 

@@ -83,7 +83,10 @@ object AppSettings {
         prefs(context).getString("video_frame_rate", "30")?.toIntOrNull() ?: 30
 
     fun videoBitrateKbps(context: Context): Int =
-        prefs(context).getString("video_bitrate_kbps", "6000")?.toIntOrNull() ?: 6000
+        prefs(context).getString("video_bitrate_kbps", "4000")?.toIntOrNull() ?: 4000
+
+    fun setVideoBitrateKbps(context: Context, kbps: Int) =
+        prefs(context).edit().putString("video_bitrate_kbps", kbps.toString()).apply()
 
     /**
      * Auto-detect replicates the exact formula CarDisplay.attach() already
@@ -185,6 +188,64 @@ object AppSettings {
             else -> AaAudioRoute.PHONE_DIRECT
         }
 
+    fun aaServerHost(context: Context): String =
+        prefs(context).getString("aa_server_host", "127.0.0.1")?.trim()?.ifBlank { "127.0.0.1" } ?: "127.0.0.1"
+
+    fun setAaServerHost(context: Context, value: String) =
+        prefs(context).edit().putString("aa_server_host", value.trim().ifBlank { "127.0.0.1" }).apply()
+
+    fun dongleSsid(context: Context): String =
+        prefs(context).getString("dongle_ssid", "Geely-AA")?.trim()?.ifBlank { "Geely-AA" } ?: "Geely-AA"
+
+    fun donglePassword(context: Context): String =
+        prefs(context).getString("dongle_password", "geely2024")?.trim()?.ifBlank { "geely2024" } ?: "geely2024"
+
+    fun setVideoDownscale720p(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean("video_downscale_720p", value).apply()
+
+    fun setVideoDpiAuto(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean("video_dpi_auto", value).apply()
+
+    fun setManualVideoDpi(context: Context, value: Int) =
+        prefs(context).edit().putString("video_dpi_manual", value.toString()).apply()
+
+    fun setDebugOverlay(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean("debug_overlay", value).apply()
+
     fun updateAutoCheck(context: Context): Boolean =
         prefs(context).getBoolean("update_auto_check", true)
+
+    fun knownPilots(context: Context): Map<String, String> {
+        val raw = prefs(context).getString("known_pilots_entries", "").orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        for (line in raw.lineSequence()) {
+            val idx = line.indexOf('\t')
+            if (idx <= 0) continue
+            val ssid = line.substring(0, idx).trim()
+            val driver = line.substring(idx + 1).trim()
+            if (ssid.isNotBlank() && driver.isNotBlank()) {
+                result[ssid] = driver
+            }
+        }
+        return result
+    }
+
+    fun saveKnownPilot(context: Context, ssid: String, driverName: String) {
+        val cleanSsid = ssid.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim()
+        val cleanDriver = driverName.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim()
+        if (cleanSsid.isBlank() || cleanDriver.isBlank()) return
+        val updated = knownPilots(context).toMutableMap()
+        updated[cleanSsid] = cleanDriver
+        val encoded = updated.entries.joinToString("\n") { "${it.key}\t${it.value}" }
+        prefs(context).edit().putString("known_pilots_entries", encoded).apply()
+    }
+
+    fun removeKnownPilot(context: Context, ssid: String) {
+        val updated = knownPilots(context).toMutableMap()
+        val removed = updated.keys.removeAll { it.equals(ssid.trim(), ignoreCase = true) }
+        if (!removed) return
+        val encoded = updated.entries.joinToString("\n") { "${it.key}\t${it.value}" }
+        prefs(context).edit().putString("known_pilots_entries", encoded).apply()
+    }
 }

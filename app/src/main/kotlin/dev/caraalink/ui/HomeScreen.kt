@@ -2,6 +2,7 @@ package dev.caraalink.ui
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -223,6 +224,10 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenNearby: () -> Unit, showSupport
             }
             Spacer(Modifier.height(16.dp))
             HomeActions(state, connection, onOpenNearby)
+            Spacer(Modifier.height(8.dp))
+            DashLink("Simular Pantalla Geely (Probar aquí)") {
+                context.startActivity(Intent(context, CarHubPreviewActivity::class.java))
+            }
             SendLogsLink()
         }
     }
@@ -243,12 +248,17 @@ private fun HomeActions(state: HomeState, connection: ConnectionSnapshot, onOpen
             DashLink(stringResource(R.string.home_choose_car), onOpenNearby)
         }
         HomeState.WIFI_OFF -> {
-            AmberButton(stringResource(R.string.home_wifi_settings), { context.startActivity(Intent(Settings.Panel.ACTION_WIFI)) })
+            AmberButton(stringResource(R.string.home_wifi_settings), { context.startActivity(wifiSettingsIntent()) })
             Spacer(Modifier.height(4.dp))
             DashLink(stringResource(R.string.home_try_again)) { retryWireless(context, connection) }
         }
     }
 }
+
+/** Opens the Wi-Fi panel on Android 10+ or full Wi-Fi settings on Android 9. */
+internal fun wifiSettingsIntent(): Intent = Intent(
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_WIFI else Settings.ACTION_WIFI_SETTINGS,
+)
 
 /** Zips the logs and opens the share sheet, so a tester far away can send them over any chat app. */
 @Composable

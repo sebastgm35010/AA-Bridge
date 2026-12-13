@@ -81,7 +81,12 @@ class AaMicCapture(private val context: Context, private val onChunk: (ByteArray
                 if (++chunks % 50 == 0) {
                     // stop() may release the recorder meanwhile.
                     runCatching {
-                        logger.log("peak=$peak silenced=${rec.activeRecordingConfiguration?.isClientSilenced} device=${rec.routedDevice?.type}")
+                        val silenced = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                            rec.activeRecordingConfiguration?.isClientSilenced
+                        } else {
+                            null
+                        }
+                        logger.log("peak=$peak silenced=$silenced device=${rec.routedDevice?.type}")
                     }
                     peak = 0
                 }

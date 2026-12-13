@@ -68,7 +68,7 @@ class AaVideoDecoder(private val width: Int, private val height: Int) {
         val c = codec ?: return
         dev.caraalink.diagnostics.PerfStats.recordAaFrame(nal.size)
         try {
-            val index = freeInputs.poll(10, TimeUnit.MILLISECONDS) ?: run {
+            val index = freeInputs.poll(50, TimeUnit.MILLISECONDS) ?: run {
                 dev.caraalink.diagnostics.PerfStats.aaDecoderMisses++
                 return
             }

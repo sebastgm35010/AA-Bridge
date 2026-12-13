@@ -45,7 +45,7 @@ class AaSessionProbe(
         val host: String = "127.0.0.1",
         val port: Int = 5277,
         val connectTimeoutMs: Int = 5_000,
-        val readTimeoutMs: Int = 15_000,
+        val readTimeoutMs: Int = 20_000,
         // Discovery + audio focus + one CHANNEL_OPEN_REQUEST per registered
         // service already uses ~10 messages before any media setup happens;
         // the old default of 10 made the probe hang up on itself (closing the
@@ -61,6 +61,8 @@ class AaSessionProbe(
         val retryDelayMs: Long = 2_000,
         /** True only for the on-phone Car Preview session -- see AaServiceDiscovery.configFromSettings(). */
         val preview: Boolean = false,
+        /** Non-null enables wireless server mode (listen for incoming AA connections instead of dialing [host]). */
+        val listenPort: Int? = null,
     )
 
     companion object {
@@ -81,7 +83,10 @@ class AaSessionProbe(
     /** Called when the initial retries ran out without a session (not after stop()). */
     @Volatile
     var onGaveUp: (() -> Unit)? = null
+    @Volatile
+    var onFailureNote: ((String) -> Unit)? = null
     private var socket: Socket? = null
+    @Volatile private var serverSocket: java.net.ServerSocket? = null
     private var worker: Thread? = null
 
     /**
@@ -287,7 +292,8 @@ class AaSessionProbe(
             Log.w(TAG, "start: already running")
             return
         }
-        logger.log("=== AA session probe ${config.host}:${config.port}")
+        val endpointDesc = if (config.listenPort != null) "listen:${config.listenPort}" else "${config.host}:${config.port}"
+        logger.log("=== AA session probe $endpointDesc")
         Log.i(TAG, "start")
         // CarSession's watchdog starts polling this within milliseconds of
         // start() returning, but lastVideoFrameAt otherwise stays at its 0L
@@ -342,6 +348,8 @@ class AaSessionProbe(
             }
             runCatching { socket?.close() }
             socket = null
+            runCatching { serverSocket?.close() }
+            serverSocket = null
             worker?.interrupt()
             worker = null
             // Each reconnect builds a brand-new AaSessionProbe (openAndroidAuto()),
@@ -352,6 +360,13 @@ class AaSessionProbe(
             mediaExecutor.shutdownNow()
             audioExecutor.shutdownNow()
         }, "AaSessionProbe-stop").apply { isDaemon = true }.start()
+    }
+
+    /** Stops the probe and briefly awaits worker exit (must NOT be called on the main thread). */
+    fun stopAndWait(timeoutMs: Long = 350L) {
+        val w = worker
+        stop()
+        runCatching { w?.join(timeoutMs) }
     }
 
     /**
@@ -402,6 +417,8 @@ class AaSessionProbe(
             running.set(false)
             runCatching { socket?.close() }
             socket = null
+            runCatching { serverSocket?.close() }
+            serverSocket = null
             if (active === this) active = null
         }
     }
@@ -410,16 +427,48 @@ class AaSessionProbe(
     private fun attemptOnce(): Boolean {
         return try {
             val identity = AaIdentity.load(context)
-            val s = Socket().apply {
-                // Nagle held our small acks and touch writes about 30 ms each.
-                tcpNoDelay = true
-                connect(InetSocketAddress(config.host, config.port), config.connectTimeoutMs)
-                soTimeout = config.readTimeoutMs
+            val s = if (config.listenPort != null) {
+                val ss = java.net.ServerSocket().apply {
+                    reuseAddress = true
+                    soTimeout = 3_000
+                    bind(InetSocketAddress(config.listenPort))
+                }
+                serverSocket = ss
+                var accepted: Socket? = null
+                while (running.get() && accepted == null) {
+                    try {
+                        accepted = ss.accept()
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // Keep polling running flag cleanly.
+                    }
+                }
+                runCatching { ss.close() }
+                serverSocket = null
+                val client = accepted ?: return false
+                client.apply {
+                    tcpNoDelay = true
+                    keepAlive = true
+                    receiveBufferSize = 512 * 1024
+                    soTimeout = config.readTimeoutMs
+                }
+            } else {
+                Socket().apply {
+                    // Nagle held our small acks and touch writes about 30 ms each.
+                    tcpNoDelay = true
+                    keepAlive = true
+                    receiveBufferSize = 512 * 1024
+                    connect(InetSocketAddress(config.host, config.port), config.connectTimeoutMs)
+                    soTimeout = config.readTimeoutMs
+                }
             }
             socket = s
             val input = DataInputStream(s.getInputStream())
             val output = s.getOutputStream()
-            logger.log("tcp connected ${s.localSocketAddress} -> ${s.remoteSocketAddress}")
+            if (config.listenPort != null) {
+                logger.log("tcp accepted ${s.remoteSocketAddress} -> :${config.listenPort}")
+            } else {
+                logger.log("tcp connected ${s.localSocketAddress} -> ${s.remoteSocketAddress}")
+            }
 
             // --- rung 1: version exchange ---
             val request = AaFraming.versionRequest(
@@ -442,7 +491,8 @@ class AaSessionProbe(
             logger.log("VERSION_RESPONSE $major.$minor status=$status")
 
             // --- rung 2: TLS inside encapsulated-SSL control messages ---
-            val engine = identity.sslContextLeafOnly.createSSLEngine(config.host, config.port).apply {
+            val peerHost = s.inetAddress?.hostAddress ?: config.host
+            val engine = identity.sslContextLeafOnly.createSSLEngine(peerHost, s.port).apply {
                 useClientMode = true
                 // Reference app pins TLSv1.2 only (`enabled=[TLSv1.2]`); offering
                 // 1.3 as well made our ClientHello 233B vs their 138B. Match it.
@@ -805,6 +855,16 @@ class AaSessionProbe(
         } catch (e: Exception) {
             logger.log("failed: ${e.javaClass.simpleName}: ${e.message}")
             Log.w(TAG, "session failed", e)
+            if (!everEstablished && running.get()) {
+                val msg = when (e) {
+                    is java.net.SocketTimeoutException ->
+                        "El móvil aceptó TCP pero no respondió — reinicia el servidor AA en ese móvil"
+                    is java.net.ConnectException ->
+                        "Puerto :${config.port} cerrado en ${config.host} — inicia el servidor AA o usa BT/:5288"
+                    else -> "Error de conexión: ${e.javaClass.simpleName}"
+                }
+                runCatching { onFailureNote?.invoke(msg) }
+            }
             false
         } finally {
             isConnectionActive = false
@@ -817,6 +877,8 @@ class AaSessionProbe(
             audioPlayer = null
             runCatching { socket?.close() }
             socket = null
+            runCatching { serverSocket?.close() }
+            serverSocket = null
         }
     }
 
