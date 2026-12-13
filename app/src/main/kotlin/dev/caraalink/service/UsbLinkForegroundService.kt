@@ -75,6 +75,8 @@ class UsbLinkForegroundService : Service() {
     private var transportReconnectAttempts = 0
     private var transportReconnectRunnable: Runnable? = null
     private var stopping = false
+    private var accessoryDetached = false
+    private var sessionStartedAtMs = 0L
 
     private val wirelessLog by lazy { DiagnosticLogger(this, "wireless") }
     private val phoneLog by lazy { DiagnosticLogger(this, "phone") }
@@ -104,7 +106,10 @@ class UsbLinkForegroundService : Service() {
     // reconnect loop, notification gone.
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            Log.i(TAG, "USB_ACCESSORY_DETACHED -- stopping in 30s unless reattached")
+            Log.i(TAG, "USB_ACCESSORY_DETACHED -- cancelling reconnects, stopping in 30s unless reattached")
+            accessoryDetached = true
+            transportReconnectRunnable?.let { handler.removeCallbacks(it) }
+            transportReconnectRunnable = null
             detachStopRunnable?.let { handler.removeCallbacks(it) }
             val runnable = Runnable {
                 Log.i(TAG, "detachStopRunnable: still unplugged after 30s, stopping")
@@ -170,6 +175,19 @@ class UsbLinkForegroundService : Service() {
             Log.w(TAG, "handleStart: ${intent.action} with no EXTRA_ACCESSORY")
             return
         }
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (intent.action == ACTION_START_SESSION && shouldIgnoreDuplicateAttach(
+                hasActiveSession = session != null,
+                detached = accessoryDetached,
+                msSinceLastStart = nowMs - sessionStartedAtMs,
+                lastPhase = ConnectionStateHolder.snapshot.phase,
+            )
+        ) {
+            Log.i(TAG, "handleStart: ignoring duplicate ${intent.action} (${nowMs - sessionStartedAtMs}ms after session start)")
+            return
+        }
+        accessoryDetached = false
+        sessionStartedAtMs = nowMs
         Log.i(TAG, "handleStart: ${intent.action} with accessory=${accessory.manufacturer}/${accessory.model}")
         pendingAccessory = accessory
         // The cable wins: drop any wireless search before the cable session starts.
@@ -549,7 +567,13 @@ class UsbLinkForegroundService : Service() {
         Log.i(TAG, "scheduleTransportReconnect: attempt $transportReconnectAttempts in ${delayMs}ms")
         val runnable = Runnable {
             transportReconnectRunnable = null
-            if (!stopping) beginSession(accessory)
+            if (stopping || accessoryDetached) return@Runnable
+            val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+            val liveAccessory = usbManager.accessoryList?.firstOrNull {
+                it.manufacturer == accessory.manufacturer && it.model == accessory.model
+            } ?: accessory
+            pendingAccessory = liveAccessory
+            beginSession(liveAccessory)
         }
         transportReconnectRunnable = runnable
         handler.postDelayed(runnable, delayMs)
@@ -571,6 +595,9 @@ class UsbLinkForegroundService : Service() {
     private fun cleanUp() {
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectRunnable = null
+        accessoryDetached = false
+        pendingAccessory = null
+        sessionStartedAtMs = 0L
         closeWireless(disconnect = true)
         session?.stop()
         session = null
@@ -660,7 +687,8 @@ class UsbLinkForegroundService : Service() {
         private const val CHANNEL_ID = "usb_link"
         private const val NOTIFICATION_ID = 1
         private const val MAX_TRANSPORT_RECONNECT_ATTEMPTS = 4
-        private const val TRANSPORT_RECONNECT_BASE_DELAY_MS = 2_000L
+        private const val TRANSPORT_RECONNECT_BASE_DELAY_MS = 1_000L
+        private const val DUPLICATE_ATTACH_DEBOUNCE_MS = 4_000L
         /** QDLink ignores a cable session within 6 s of the last one (Shams-eldin's Emgrand Auto, from QDLink's code). */
         private val QD_RECONNECT_DELAYS_MS = longArrayOf(6_000, 6_000, 10_000, 30_000, 60_000)
         private const val OPEN_TO_RECONNECT_ID = 4
@@ -673,6 +701,18 @@ class UsbLinkForegroundService : Service() {
         const val ACTION_START_ADB_PROBE = "dev.caraalink.service.action.START_ADB_PROBE"
         const val ACTION_STOP = "dev.caraalink.service.action.STOP"
         const val ACTION_START_SESSION = "dev.caraalink.service.action.START_SESSION"
+        /** Ignores duplicate USB_ACCESSORY_ATTACHED broadcasts while the current cable session is still healthy. */
+        internal fun shouldIgnoreDuplicateAttach(
+            hasActiveSession: Boolean,
+            detached: Boolean,
+            msSinceLastStart: Long,
+            lastPhase: ConnectionPhase?,
+        ): Boolean =
+            hasActiveSession &&
+                !detached &&
+                msSinceLastStart in 0L until DUPLICATE_ATTACH_DEBOUNCE_MS &&
+                lastPhase != ConnectionPhase.ERROR
+
         /** A session that just failed stops the service; a leftover ERROR seen by a later update must not. */
         internal fun shouldStopOnError(previous: ConnectionPhase?, snapshot: ConnectionSnapshot): Boolean =
             snapshot.phase == ConnectionPhase.ERROR && previous != ConnectionPhase.ERROR && snapshot.link != CarLink.WIRELESS

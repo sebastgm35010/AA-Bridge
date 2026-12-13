@@ -26,4 +26,48 @@ class LinkPolicyTest {
         assertEquals(dev.caraalink.connection.WirelessPhase.FAILED, UsbLinkForegroundService.afterFailedAttempt(reconnectUntil = 120_000, now = 120_001))
         assertEquals(dev.caraalink.connection.WirelessPhase.FAILED, UsbLinkForegroundService.afterFailedAttempt(reconnectUntil = 0, now = 5_000))
     }
+
+    @Test
+    fun ignoresDuplicateAttachOnlyWhileCableSessionIsHealthy() {
+        assertTrue(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                detached = false,
+                msSinceLastStart = 500L,
+                lastPhase = ConnectionPhase.ATTACHED,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = false,
+                detached = false,
+                msSinceLastStart = 500L,
+                lastPhase = ConnectionPhase.ATTACHED,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                detached = true,
+                msSinceLastStart = 500L,
+                lastPhase = ConnectionPhase.ATTACHED,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                detached = false,
+                msSinceLastStart = 500L,
+                lastPhase = ConnectionPhase.ERROR,
+            ),
+        )
+        assertFalse(
+            UsbLinkForegroundService.shouldIgnoreDuplicateAttach(
+                hasActiveSession = true,
+                detached = false,
+                msSinceLastStart = 4_500L,
+                lastPhase = ConnectionPhase.STREAMING,
+            ),
+        )
+    }
 }

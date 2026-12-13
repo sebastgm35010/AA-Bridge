@@ -3,10 +3,12 @@ package dev.caraalink.video
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.os.SystemClock
 import android.view.Surface
 
 /**
@@ -28,21 +30,33 @@ class CarVideoEncoder(
     lateinit var inputSurface: Surface
         private set
     @Volatile private var released = false
+    @Volatile private var lastKeyFrameRequestAt = 0L
 
-    fun start() {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+    private fun baseFormat(): MediaFormat =
+        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            // CarbitLink's values: a keyframe every 3 s, and repeats only on a screen static for 100 ms.
-            // Repeating every frame interval can slip copies between AA's frames and overflow the pull queue.
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            // Keep keyframes frequent enough for fast decoder recovery and refresh idle frames every 50 ms.
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 50_000L)
+        }
+
+    fun start() {
+        val caps = runCatching { codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull()
+        val format = baseFormat().apply {
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
             // 1920-wide frames exceed Level 3.1. QDLink 1.9.8 switches to 4.0 there too.
             val level = if (maxOf(width, height) >= 1920) MediaCodecInfo.CodecProfileLevel.AVCLevel4 else MediaCodecInfo.CodecProfileLevel.AVCLevel31
             setInteger(MediaFormat.KEY_LEVEL, level)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            if (caps?.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true) {
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
+            ) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
             // No KEY_PRIORITY / KEY_OPERATING_RATE / QTI low-latency: 1.2.0 added them and two users' encoders
             // then never output a frame, so the car hung on initializing. 1.1.1 ran without them.
         }
@@ -80,20 +94,22 @@ class CarVideoEncoder(
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
-            // Some encoders reject the baseline/level/low-latency hints; retry plain.
+            // Some encoders reject the baseline/level/CBR/low-latency hints; fall back to plain baseFormat().
             log("encoder configure with hints failed, retrying plain: $e")
-            listOf(MediaFormat.KEY_PROFILE, MediaFormat.KEY_LEVEL, MediaFormat.KEY_LOW_LATENCY).forEach { format.removeKey(it) }
             codec.reset()
             codec.setCallback(callback, handler)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.configure(baseFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
         inputSurface = codec.createInputSurface()
         codec.start()
         log("encoder started: ${codec.name} ${width}x$height ${fps}fps ${bitRate}bps")
     }
 
-    fun requestKeyFrame() {
+    fun requestKeyFrame(force: Boolean = false) {
         if (released) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastKeyFrameRequestAt < KEYFRAME_REQUEST_MIN_INTERVAL_MS) return
+        lastKeyFrameRequestAt = now
         runCatching { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
     }
 
@@ -104,5 +120,9 @@ class CarVideoEncoder(
         runCatching { codec.release() }
         runCatching { inputSurface.release() }
         thread.quitSafely()
+    }
+
+    companion object {
+        private const val KEYFRAME_REQUEST_MIN_INTERVAL_MS = 700L
     }
 }

@@ -154,14 +154,14 @@ object AppSettings {
      * Custom resolution still wins outright when it's set.
      */
     fun videoDownscale720p(context: Context): Boolean =
-        prefs(context).getBoolean("video_downscale_720p", true)
+        prefs(context).getBoolean("video_downscale_720p", false)
 
-    /** Moves every install once onto 720p at 30 fps, which tested much faster than 1080p at 60. */
+    /** Sets 1080p at 30 fps once for modern phones / Geely 1920px wide display. */
     fun applyFastVideoDefaults(context: Context) {
         val p = prefs(context)
-        if (p.getBoolean("fast_video_defaults", false)) return
-        p.edit().putBoolean("video_downscale_720p", true).putString("video_frame_rate", "30")
-            .putBoolean("fast_video_defaults", true).apply()
+        if (p.getBoolean("geely_video_defaults_v1", false)) return
+        p.edit().putBoolean("video_downscale_720p", false).putString("video_frame_rate", "30")
+            .putBoolean("geely_video_defaults_v1", true).apply()
     }
 
     /**

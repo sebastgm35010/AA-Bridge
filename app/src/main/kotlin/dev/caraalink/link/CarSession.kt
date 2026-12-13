@@ -3,6 +3,7 @@ package dev.caraalink.link
 import android.content.Context
 
 import android.hardware.usb.UsbAccessory
+import android.os.SystemClock
 import android.util.Log
 import dev.caraalink.aa.AndroidAutoServer
 import dev.caraalink.connection.ConnectionPhase
@@ -42,11 +43,15 @@ class CarSession(
     /** The driver left Android Auto on purpose; stay on Closed until they tap to reopen. */
     private fun closeAa() {
         aaWatchdog.removeCallbacksAndMessages(null)
-        dev.caraalink.aa.AaSessionProbe.active?.stop()
+        dev.caraalink.aa.AaSessionProbe.active?.let {
+            it.stop()
+            lastAaStoppedAt = SystemClock.elapsedRealtime()
+        }
         display.showStatus(CarScreen.CLOSED)
     }
 
     @Volatile private var released = false
+    @Volatile private var lastAaStoppedAt = 0L
 
     private val frameLock = Any()
     @Volatile private var dataStream: MirrorStream? = null
@@ -118,7 +123,12 @@ class CarSession(
         AndroidAutoServer.cancelNeedsTap(context)
         dev.caraalink.aa.AaReconnectBus.onVideoSettingsChanged = null
         // Closing an Android Auto connection mid-handshake wedges its server ("Already connected" later).
-        if (!keepAndroidAuto) dev.caraalink.aa.AaSessionProbe.active?.stop()
+        if (!keepAndroidAuto) {
+            dev.caraalink.aa.AaSessionProbe.active?.let {
+                it.stop()
+                lastAaStoppedAt = SystemClock.elapsedRealtime()
+            }
+        }
         aaDecoder?.stop()
         aaDecoder = null
         android.os.Handler(android.os.Looper.getMainLooper()).post { features.stop() }
@@ -182,8 +192,11 @@ class CarSession(
                 }
                 return@Thread
             }
-            // Gearhead tears down the previous session for ~2s after an exit; don't race it.
-            Thread.sleep(2000)
+            // Gearhead tears down the previous session for ~2s after an exit; only wait if we recently stopped one.
+            val sinceStop = SystemClock.elapsedRealtime() - lastAaStoppedAt
+            if (lastAaStoppedAt > 0L && sinceStop in 0L until 2_000L) {
+                Thread.sleep(2_000L - sinceStop)
+            }
             if (!mayAutoOpenAa(released, display.screen)) {
                 logger.log("openAndroidAuto: unplugged or closed while starting -- not opening")
                 openingAa = false
@@ -399,8 +412,9 @@ class CarSession(
         this.config = config
         CarScreenInfo.update(config.width, config.height)
         val fps = if (config.wantFps > 0) config.wantFps else 30
-        // The car's own request, as CarbitLink sends it; the setting only covers a car that asks for none.
-        val bitRate = if (config.bitRate > 0) config.bitRate else dev.caraalink.settings.AppSettings.videoBitrateKbps(context) * 1000
+        // The car's own request, clamped to safe bounds for both phone encoder and Geely decoder.
+        val rawBitRate = if (config.bitRate > 0) config.bitRate else dev.caraalink.settings.AppSettings.videoBitrateKbps(context) * 1000
+        val bitRate = rawBitRate.coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)
         // The dongle re-sends this CONFIG_CAPTURE control message on its own
         // periodically -- not just on an actual resolution/orientation change
         // -- confirmed from a real log: it showed up twice (~9s apart) during
@@ -476,7 +490,7 @@ class CarSession(
         }
         logger.log("data stream open; encoded so far=$framesEncoded, requesting keyframe")
         ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.STREAMING) }
-        encoder?.requestKeyFrame()
+        encoder?.requestKeyFrame(force = true)
         display.redraw()
     }
 
@@ -580,6 +594,8 @@ class CarSession(
         private const val TAG = "CarSession"
         private const val APPSTATUS_BACKGROUND = 0x20030
         private const val MAX_PULL_QUEUE = 2
+        private const val MIN_VIDEO_BITRATE = 2_000_000
+        private const val MAX_VIDEO_BITRATE = 8_000_000
         private const val ENCODER_STALL_MS = 200L
         /** A frame queued longer than this means the car fell behind: skip ahead to a fresh keyframe. */
         private const val MAX_PUSH_LAG_MS = 150L

@@ -70,7 +70,7 @@
             android:key="video_downscale_720p"
             android:title="Downscale resolution"
             android:summary="Send AA a 720p frame instead of 1080p -- fewer pixels for the same adaptive bitrate to cover, less blocky. Separate from Custom resolution below."
-            android:defaultValue="true" />
+            android:defaultValue="false" />
         <ListPreference
             android:key="aa_fill_mode"
             android:title="Car screen fill"

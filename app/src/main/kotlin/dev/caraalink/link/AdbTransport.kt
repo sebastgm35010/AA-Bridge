@@ -112,7 +112,7 @@ class AdbTransport(
             // to land in that window. Cheap and reversible; revert if it
             // makes no measurable difference to EIO frequency.
             try {
-                Thread.sleep(300)
+                Thread.sleep(50)
             } catch (_: InterruptedException) {
                 return@Thread // stop() interrupted the settle delay and already closed the transport.
             }
@@ -149,13 +149,24 @@ class AdbTransport(
 
     /** Returns false if every attempt failed -- caller must not enter [readLoop] on that fd. */
     private fun sendZeroKick(): Boolean {
+        var consecutiveEnodev = 0
         repeat(50) { attempt ->
             try {
                 synchronized(writeLock) { conn.output.write(ByteArray(24)); conn.output.flush() }
                 logger.log("zero kick sent (attempt ${attempt + 1}), waiting for CNXN")
                 return true
             } catch (e: IOException) {
-                logger.log("zero kick attempt ${attempt + 1} failed: ${e.message}")
+                val msg = e.message.orEmpty()
+                logger.log("zero kick attempt ${attempt + 1} failed: $msg")
+                if (msg.contains("ENODEV", ignoreCase = true)) {
+                    consecutiveEnodev++
+                    if (consecutiveEnodev >= ZERO_KICK_ENODEV_ABORT) {
+                        logger.log("zero kick aborting early after $consecutiveEnodev ENODEV errors")
+                        return false
+                    }
+                } else {
+                    consecutiveEnodev = 0
+                }
                 try { Thread.sleep(20) } catch (_: InterruptedException) { return false } // stopped mid-retry
             }
         }
@@ -270,6 +281,7 @@ class AdbTransport(
 
     companion object {
         private const val TAG = "AdbTransport"
+        private const val ZERO_KICK_ENODEV_ABORT = 8
         private const val VERSION = 0x01000000
         private const val VERSION_SKIP_CHECKSUM = 0x01000001
         private val EMPTY = ByteArray(0)
