@@ -72,7 +72,10 @@ class CarSession(
             logger.log("openAccessory() returned null")
             return false
         }
-        logger.log("Opened accessory ${accessory.manufacturer}/${accessory.model}")
+        val adbEnabled = runCatching {
+            android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.ADB_ENABLED, 0) == 1
+        }.getOrNull()
+        logger.log("Opened accessory ${accessory.manufacturer}/${accessory.model} (adbEnabled=$adbEnabled)")
         ConnectionStateHolder.update {
             it.copy(phase = ConnectionPhase.ATTACHED, accessoryManufacturer = accessory.manufacturer,
                 accessoryModel = accessory.model, lastError = null)
@@ -120,6 +123,7 @@ class CarSession(
     private fun release() {
         released = true
         aaWatchdog.removeCallbacksAndMessages(null)
+        watchdog.removeCallbacksAndMessages(null)
         pollThread?.interrupt()
         pollThread = null
         AndroidAutoServer.cancelNeedsTap(context)
@@ -460,6 +464,7 @@ class CarSession(
         }
         encoder = enc
         display.attach(enc.inputSurface, config.encodeWidth, config.encodeHeight)
+        armNoVideoWatchdog()
         // First point the car display exists; once per session, since every CONFIG_CAPTURE lands here.
         if (!autoLaunchedAa) {
             autoLaunchedAa = true
@@ -496,6 +501,7 @@ class CarSession(
     }
 
     override fun onDataStreamOpen(stream: MirrorStream) {
+        watchdog.removeCallbacks(noVideoWatchdogRunnable)
         synchronized(frameLock) {
             dataStream = stream
             configSent = false
@@ -512,8 +518,18 @@ class CarSession(
     }
 
     override fun onDataStreamClosed(stream: MirrorStream) {
-        synchronized(frameLock) { if (dataStream === stream) dataStream = null }
+        val currentClosed = synchronized(frameLock) {
+            if (dataStream === stream) {
+                dataStream = null
+                true
+            } else {
+                false
+            }
+        }
         logger.log("data stream closed; requests=$frameRequests sent=$framesSent encoded=$framesEncoded")
+        if (currentClosed && !released) {
+            armNoVideoWatchdog()
+        }
     }
 
     override fun onFrameRequested(stream: MirrorStream) {
@@ -548,6 +564,18 @@ class CarSession(
     }
 
     private val watchdog = android.os.Handler(android.os.Looper.getMainLooper())
+    private val noVideoWatchdogRunnable = Runnable {
+        if (!noVideoStreamTimedOut(released, hasDataStream = dataStream != null, hasTransport = transport != null)) return@Runnable
+        logger.log("Mirror watchdog: no video data stream after ${NO_VIDEO_STREAM_MS}ms -- restarting session")
+        transport?.stop("watchdog: no video stream from head unit")
+    }
+
+    private fun armNoVideoWatchdog() {
+        watchdog.removeCallbacks(noVideoWatchdogRunnable)
+        if (!released && dataStream == null) {
+            watchdog.postDelayed(noVideoWatchdogRunnable, NO_VIDEO_STREAM_MS)
+        }
+    }
 
     /** If the encoder stalls, answer with an empty frame as CarbitLink does; replaying an old one jumps the picture back. */
     private fun scheduleStarvationCheck(stream: MirrorStream) {
@@ -633,6 +661,7 @@ class CarSession(
         private const val MAX_VIDEO_BITRATE = 8_000_000
         private const val PULL_RESUME_KEYFRAME_MS = 3_000L
         private const val ENCODER_STALL_MS = 200L
+        private const val NO_VIDEO_STREAM_MS = 20_000L
         /** A frame queued longer than this means the car fell behind: skip ahead to a fresh keyframe. */
         private const val MAX_PUSH_LAG_MS = 150L
         private const val AA_WATCHDOG_CHECK_MS = 5_000L
@@ -664,6 +693,10 @@ class CarSession(
         /** Reconnect backoff that long means Android Auto's server is gone, not just restarting. */
         internal fun lostServer(connectionActive: Boolean, inactiveForMs: Long): Boolean =
             !connectionActive && inactiveForMs >= LOST_SERVER_MS
+
+        /** True when CONFIG_CAPTURE ran or data stream closed and tcp:10920 did not reopen before the timeout. */
+        internal fun noVideoStreamTimedOut(released: Boolean, hasDataStream: Boolean, hasTransport: Boolean): Boolean =
+            !released && !hasDataStream && hasTransport
 
         // AA's head unit server never answers again after a connection we close, so probe by bind, not connect.
         internal fun isListening(port: Int): Boolean = runCatching {

@@ -1,9 +1,15 @@
 package dev.caraalink
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -36,12 +42,32 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "MainActivity"
+        private const val ACTION_USB_PERMISSION_SUFFIX = ".USB_PERMISSION"
+        private const val USB_RECONNECT_COOLDOWN_MS = 3_000L
     }
 
     private var supportBanner by mutableStateOf(false)
     private var supportPopup by mutableStateOf(false)
     // Set where the intent arrives (onCreate/onNewIntent), read in onResume: onStart runs before onNewIntent.
     private var carLaunchPending = false
+    private var lastUsbStartAttemptMs = 0L
+    private var usbPermissionReceiverRegistered = false
+
+    private fun usbPermissionAction(): String = "$packageName$ACTION_USB_PERMISSION_SUFFIX"
+
+    private val usbPermissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != usbPermissionAction()) return
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            @Suppress("DEPRECATION")
+            val accessory = intent.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY)
+                ?: attachedAccessory()
+            Log.i(TAG, "usbPermissionReceiver: granted=$granted accessory=${accessory?.manufacturer}/${accessory?.model}")
+            if (granted && accessory != null) {
+                startUsbSession(accessory)
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,6 +76,7 @@ class MainActivity : ComponentActivity() {
             androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
+        registerUsbPermissionReceiver()
         Log.i(TAG, "onCreate: launch intent action=${intent?.action} extras=${intent?.extras}")
         dev.caraalink.diagnostics.CrashMarker.consumeLastCrash(this)?.let { summary ->
             Toast.makeText(this, "Restarted after a crash: $summary", Toast.LENGTH_LONG).show()
@@ -172,6 +199,58 @@ class MainActivity : ComponentActivity() {
         Toast.makeText(this, "AA TLS receiver: ${mode.name}/${role.name}", Toast.LENGTH_SHORT).show()
     }
 
+    private fun registerUsbPermissionReceiver() {
+        if (usbPermissionReceiverRegistered) return
+        val filter = IntentFilter(usbPermissionAction())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(usbPermissionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(usbPermissionReceiver, filter)
+        }
+        usbPermissionReceiverRegistered = true
+    }
+
+    private fun attachedAccessory(): UsbAccessory? =
+        runCatching { getSystemService(UsbManager::class.java)?.accessoryList?.firstOrNull() }.getOrNull()
+
+    private fun startUsbSession(accessory: UsbAccessory) {
+        lastUsbStartAttemptMs = SystemClock.elapsedRealtime()
+        val serviceIntent = Intent(this, UsbLinkForegroundService::class.java)
+            .setAction(UsbLinkForegroundService.ACTION_START_SESSION)
+            .putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
+        startForegroundService(serviceIntent)
+    }
+
+    private fun maybeConnectAttachedAccessory(requestPermissionIfNeeded: Boolean) {
+        if (!AppSettings.autoReconnectUsb(this)) return
+        val snap = dev.caraalink.connection.ConnectionStateHolder.snapshot
+        if (snap.link == dev.caraalink.connection.CarLink.CABLE &&
+            (snap.phase == dev.caraalink.connection.ConnectionPhase.ATTACHED ||
+                snap.phase == dev.caraalink.connection.ConnectionPhase.STREAMING ||
+                snap.phase == dev.caraalink.connection.ConnectionPhase.RECONNECTING)
+        ) {
+            return
+        }
+        val usbManager = getSystemService(UsbManager::class.java) ?: return
+        val accessory = runCatching { usbManager.accessoryList?.firstOrNull() }.getOrNull() ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastUsbStartAttemptMs in 0L until USB_RECONNECT_COOLDOWN_MS) return
+        if (usbManager.hasPermission(accessory)) {
+            Log.i(TAG, "maybeConnectAttachedAccessory: permission granted for ${accessory.manufacturer}/${accessory.model}, starting session")
+            startUsbSession(accessory)
+        } else if (requestPermissionIfNeeded) {
+            Log.i(TAG, "maybeConnectAttachedAccessory: requesting USB permission for ${accessory.manufacturer}/${accessory.model}")
+            val pi = PendingIntent.getBroadcast(
+                this,
+                0,
+                Intent(usbPermissionAction()).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+            )
+            usbManager.requestPermission(accessory, pi)
+        }
+    }
+
     private fun maybeAutoStartOnAttach(intent: Intent?, recreated: Boolean = false) {
         if (intent?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
         val fromRecents = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
@@ -179,10 +258,7 @@ class MainActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         val accessory = intent.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY) ?: return
         Log.i(TAG, "maybeAutoStartOnAttach: launched via attach intent, starting car session")
-        val serviceIntent = Intent(this, UsbLinkForegroundService::class.java)
-            .setAction(UsbLinkForegroundService.ACTION_START_SESSION)
-            .putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
-        startForegroundService(serviceIntent)
+        startUsbSession(accessory)
     }
 
     // When the app is already running, picking it in the USB chooser delivers
@@ -199,6 +275,17 @@ class MainActivity : ComponentActivity() {
             supportPopup = true
             AppSettings.setSupportPopupShownAt(this, now)
         }
+        if (!byCar) {
+            maybeConnectAttachedAccessory(requestPermissionIfNeeded = false)
+        }
+    }
+
+    override fun onDestroy() {
+        if (usbPermissionReceiverRegistered) {
+            runCatching { unregisterReceiver(usbPermissionReceiver) }
+            usbPermissionReceiverRegistered = false
+        }
+        super.onDestroy()
     }
 
     override fun onStart() {

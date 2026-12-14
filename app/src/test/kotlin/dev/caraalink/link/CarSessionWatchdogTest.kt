@@ -36,4 +36,23 @@ class CarSessionWatchdogTest {
         assertTrue(CarSession.lostServer(connectionActive = false, inactiveForMs = 30_000))
         assertFalse(CarSession.lostServer(connectionActive = true, inactiveForMs = 60_000))
     }
+
+    @Test
+    fun noVideoStreamWatchdogFiresOnlyWhenActiveSessionHasNoDataStream() {
+        assertTrue(CarSession.noVideoStreamTimedOut(released = false, hasDataStream = false, hasTransport = true))
+        assertFalse(CarSession.noVideoStreamTimedOut(released = true, hasDataStream = false, hasTransport = true))
+        assertFalse(CarSession.noVideoStreamTimedOut(released = false, hasDataStream = true, hasTransport = true))
+        assertFalse(CarSession.noVideoStreamTimedOut(released = false, hasDataStream = false, hasTransport = false))
+    }
+
+    @Test
+    fun pxcHeartbeatSkipsWhenBackloggedOrClosed() {
+        val stream = FakeStream()
+        assertTrue(PxcChannel.shouldSendHeartbeat(stream))
+        stream.fakeBacklogBytes = 128
+        assertFalse(PxcChannel.shouldSendHeartbeat(stream))
+        stream.fakeBacklogBytes = 0
+        stream.close()
+        assertFalse(PxcChannel.shouldSendHeartbeat(stream))
+    }
 }

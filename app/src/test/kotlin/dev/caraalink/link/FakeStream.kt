@@ -7,6 +7,7 @@ package dev.caraalink.link
  */
 class FakeStream(override val localId: Int = 1) : MirrorStream {
     val written = mutableListOf<ByteArray>()
+    var fakeBacklogBytes = 0
     override var closed = false
         private set
 
@@ -15,6 +16,8 @@ class FakeStream(override val localId: Int = 1) : MirrorStream {
     }
 
     override fun backlogAgeMs(): Long = 0
+
+    override fun backlogBytes(): Int = fakeBacklogBytes
 
     override fun clearBacklog() {}
 

@@ -59,6 +59,8 @@ interface MirrorStream {
     fun write(data: ByteArray)
     /** How long the oldest queued write has waited; 0 when nothing is queued. */
     fun backlogAgeMs(): Long
+    /** Queued outbound bytes waiting to drain; 0 if unknown or empty. */
+    fun backlogBytes(): Int = 0
     fun clearBacklog()
 }
 

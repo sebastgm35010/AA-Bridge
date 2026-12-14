@@ -33,28 +33,50 @@ class AdbTransport(
     }
 
     inner class Stream(override val localId: Int, val remoteId: Int, val service: String, val handler: StreamHandler) : MirrorStream {
-        private val queue = ArrayDeque<Queued>()
+        // Queue complete writes so clearBacklog() only drops whole unsent frames and never
+        // truncates the tail of an already-started length-prefixed frame on the wire.
+        private val pendingMessages = ArrayDeque<Queued>()
+        private var activeMessage: Queued? = null
+        private var activeOffset = 0
+        private var queuedBytes = 0
         private var canSend = true
-        @Volatile override var closed = false
-            private set
+        private val closedFlag = AtomicBoolean(false)
+        override val closed: Boolean get() = closedFlag.get()
 
-        /** Queues [data] (split to maxdata chunks); sent one WRTE per remote OKAY. */
+        /** Queues [data] (split to maxdata chunks as it pumps); sent one WRTE per remote OKAY. */
         override fun write(data: ByteArray) {
-            if (closed || data.isEmpty()) return
+            if (data.isEmpty()) return
+            var dropped = false
             synchronized(this) {
-                var off = 0
-                while (off < data.size) {
-                    val n = minOf(maxData, data.size - off)
-                    queue.add(Queued(data.copyOfRange(off, off + n)))
-                    off += n
+                if (closedFlag.get()) return
+                if (queuedBytes + data.size > MAX_STREAM_QUEUE_BYTES) {
+                    dropped = true
+                } else {
+                    pendingMessages.add(Queued(data))
+                    queuedBytes += data.size
                 }
+            }
+            if (dropped) {
+                logger.log("stream '$service' queue cap (${MAX_STREAM_QUEUE_BYTES}B) exceeded -- dropping ${data.size}B packet to protect head unit")
+                return
             }
             pump()
         }
 
-        override fun backlogAgeMs(): Long = synchronized(this) { queue.peek()?.ageMs() ?: 0L }
+        override fun backlogAgeMs(): Long = synchronized(this) {
+            activeMessage?.ageMs() ?: pendingMessages.peek()?.ageMs() ?: 0L
+        }
 
-        override fun clearBacklog() = synchronized(this) { queue.clear() }
+        override fun backlogBytes(): Int = synchronized(this) { queuedBytes }
+
+        override fun clearBacklog() = synchronized(this) {
+            var dropped = 0
+            while (pendingMessages.isNotEmpty()) {
+                val msg = pendingMessages.poll() ?: break
+                dropped += msg.bytes.size
+            }
+            queuedBytes = (queuedBytes - dropped).coerceAtLeast(0)
+        }
 
         internal fun onRemoteOkay() {
             synchronized(this) { canSend = true }
@@ -63,25 +85,49 @@ class AdbTransport(
 
         private fun pump() {
             val chunk = synchronized(this) {
-                if (!canSend || closed) return
-                val c = queue.poll() ?: return
+                if (!canSend || closedFlag.get()) return
+                var msg = activeMessage
+                if (msg == null) {
+                    msg = pendingMessages.poll() ?: return
+                    activeMessage = msg
+                    activeOffset = 0
+                }
+                val chunkMax = maxData.coerceAtLeast(1)
+                val n = minOf(chunkMax, msg.bytes.size - activeOffset)
+                val slice = msg.bytes.copyOfRange(activeOffset, activeOffset + n)
+                activeOffset += n
+                if (activeOffset >= msg.bytes.size) {
+                    activeMessage = null
+                    activeOffset = 0
+                }
+                queuedBytes = (queuedBytes - n).coerceAtLeast(0)
                 canSend = false
-                c.bytes
+                slice
             }
             sendPacket(CMD_WRTE, localId, remoteId, chunk)
         }
 
         fun close() {
-            if (closed) return
-            closed = true
+            if (!closedFlag.compareAndSet(false, true)) return
+            synchronized(this) {
+                pendingMessages.clear()
+                activeMessage = null
+                activeOffset = 0
+                queuedBytes = 0
+            }
             sendPacket(CMD_CLSE, localId, remoteId, EMPTY)
             streams.remove(localId)
             handler.onClose(this)
         }
 
         internal fun closedByRemote() {
-            if (closed) return
-            closed = true
+            if (!closedFlag.compareAndSet(false, true)) return
+            synchronized(this) {
+                pendingMessages.clear()
+                activeMessage = null
+                activeOffset = 0
+                queuedBytes = 0
+            }
             streams.remove(localId)
             handler.onClose(this)
         }
@@ -112,7 +158,7 @@ class AdbTransport(
             // to land in that window. Cheap and reversible; revert if it
             // makes no measurable difference to EIO frequency.
             try {
-                Thread.sleep(50)
+                Thread.sleep(300)
             } catch (_: InterruptedException) {
                 return@Thread // stop() interrupted the settle delay and already closed the transport.
             }
@@ -140,11 +186,29 @@ class AdbTransport(
 
     override fun stop(reason: String) {
         if (!running.compareAndSet(true, false)) return
-        streams.values.toList().forEach { it.closedByRemote() }
+        val openStreams = streams.values.toList()
+        // On graceful user stop, send best-effort CMD_CLSE so CarbitLink on the head unit
+        // releases its USB session cleanly without waiting for heartbeat timeout.
+        if (reason == "stopped by user") {
+            openStreams.forEach { s ->
+                runCatching { sendCloseBestEffort(s.localId, s.remoteId) }
+            }
+        }
+        openStreams.forEach { it.closedByRemote() }
         conn.close()
         readThread?.interrupt()
         logger.log("Transport stopped: $reason")
         onClosed(reason)
+    }
+
+    private fun sendCloseBestEffort(localId: Int, remoteId: Int) {
+        val header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(CMD_CLSE).putInt(localId).putInt(remoteId).putInt(0)
+            .putInt(0).putInt(CMD_CLSE xor -1).array()
+        synchronized(writeLock) {
+            conn.output.write(header)
+            conn.output.flush()
+        }
     }
 
     /** Returns false if every attempt failed -- caller must not enter [readLoop] on that fd. */
@@ -185,11 +249,18 @@ class AdbTransport(
                 if (n == 0) continue
                 pending += buffer.copyOfRange(0, n)
                 while (true) {
-                    while (pending.size >= 24 && !headerValid(pending)) pending = pending.copyOfRange(1, pending.size)
+                    var offset = 0
+                    while (pending.size - offset >= 24 && !headerValid(pending, offset)) offset++
+                    if (offset > 0) pending = pending.copyOfRange(offset, pending.size)
                     if (pending.size < 24) break
                     val hb = ByteBuffer.wrap(pending, 0, 24).order(ByteOrder.LITTLE_ENDIAN)
                     val len = hb.getInt(12)
-                    if (len < 0 || pending.size < 24 + len) break
+                    if (len < 0 || len > MAX_ADB_PAYLOAD) {
+                        // Invalid payload length: advance past first byte to resync instead of wedging into OOM.
+                        pending = pending.copyOfRange(1, pending.size)
+                        continue
+                    }
+                    if (pending.size - 24 < len) break
                     val payload = pending.copyOfRange(24, 24 + len)
                     handlePacket(hb.getInt(0), hb.getInt(4), hb.getInt(8), payload)
                     pending = pending.copyOfRange(24 + len, pending.size)
@@ -209,8 +280,8 @@ class AdbTransport(
             CMD_CNXN -> {
                 // Values per libjadbd TransportBase::handleConn (claude/roadmap.md).
                 val isNew = (arg0 == VERSION || arg0 == VERSION_SKIP_CHECKSUM) && arg1 != 0x1000
-                maxData = if (isNew) arg1 else 4096
-                logger.log("CNXN from head unit v=0x${Integer.toHexString(arg0)} maxdata=$arg1 '${ascii(payload)}'")
+                maxData = if (isNew && arg1 > 0) arg1.coerceIn(4096, MAX_ADB_PAYLOAD) else 4096
+                logger.log("CNXN from head unit v=0x${Integer.toHexString(arg0)} maxdata=$arg1 (using $maxData) '${ascii(payload)}'")
                 // Old streams belong to the previous connection.
                 streams.values.toList().forEach { it.closedByRemote() }
                 sendPacket(CMD_CNXN, if (isNew) VERSION_SKIP_CHECKSUM else VERSION, maxData, BANNER)
@@ -227,7 +298,16 @@ class AdbTransport(
                 streams[stream.localId] = stream
                 logger.log("OPEN '$service' remote=$arg0 -> local=${stream.localId}")
                 sendPacket(CMD_OKAY, stream.localId, arg0, EMPTY)
-                handler.onOpen(stream)
+                if (!running.get() || stream.closed) {
+                    streams.remove(stream.localId)
+                    return
+                }
+                try {
+                    handler.onOpen(stream)
+                } catch (e: Exception) {
+                    Log.e(TAG, "handler onOpen for $service threw", e)
+                    logger.log("handler $service onOpen threw: $e")
+                }
             }
             CMD_WRTE -> {
                 val stream = streams[arg1]
@@ -256,34 +336,46 @@ class AdbTransport(
     }
 
     private fun sendPacket(cmd: Int, arg0: Int, arg1: Int, payload: ByteArray) {
+        if (!running.get()) return
         val header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(cmd).putInt(arg0).putInt(arg1).putInt(payload.size)
             .putInt(payload.sumOf { it.toInt() and 0xFF })
             .putInt(cmd xor -1).array()
         try {
             synchronized(writeLock) {
+                if (!running.get()) return
                 conn.output.write(header)
                 if (payload.isNotEmpty()) conn.output.write(payload)
                 conn.output.flush()
             }
         } catch (e: IOException) {
+            if (!running.get()) return
             logger.log("write failed: ${e.message}")
-            Thread { stop("write failed: ${e.message}") }.start()
+            Thread({ stop("write failed: ${e.message}") }, "AdbTransport-stop").start()
         }
     }
 
-    private fun headerValid(b: ByteArray): Boolean {
-        val bb = ByteBuffer.wrap(b, 0, 24).order(ByteOrder.LITTLE_ENDIAN)
-        return bb.getInt(20) == bb.getInt(0) xor -1
+    internal fun headerValid(b: ByteArray, offset: Int = 0): Boolean {
+        if (b.size - offset < 24) return false
+        val bb = ByteBuffer.wrap(b, offset, 24).order(ByteOrder.LITTLE_ENDIAN)
+        val cmd = bb.getInt(0)
+        val len = bb.getInt(12)
+        val magic = bb.getInt(20)
+        if (magic != (cmd xor -1)) return false
+        if (len < 0 || len > MAX_ADB_PAYLOAD) return false
+        return cmd == CMD_CNXN || cmd == CMD_OPEN || cmd == CMD_OKAY ||
+            cmd == CMD_CLSE || cmd == CMD_WRTE || cmd == CMD_AUTH
     }
 
     private fun ascii(b: ByteArray) = String(b, Charsets.US_ASCII)
 
     companion object {
         private const val TAG = "AdbTransport"
-        private const val ZERO_KICK_ENODEV_ABORT = 8
+        private const val ZERO_KICK_ENODEV_ABORT = 3
         private const val VERSION = 0x01000000
         private const val VERSION_SKIP_CHECKSUM = 0x01000001
+        internal const val MAX_ADB_PAYLOAD = 2 * 1024 * 1024
+        internal const val MAX_STREAM_QUEUE_BYTES = 4 * 1024 * 1024
         private val EMPTY = ByteArray(0)
         private val BANNER = "device::ro.product.name=jadbd".toByteArray(Charsets.US_ASCII)
 
@@ -293,5 +385,6 @@ class AdbTransport(
         val CMD_OKAY = cmd("OKAY")
         val CMD_CLSE = cmd("CLSE")
         val CMD_WRTE = cmd("WRTE")
+        val CMD_AUTH = cmd("AUTH")
     }
 }
