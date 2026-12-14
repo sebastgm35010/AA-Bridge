@@ -19,6 +19,8 @@ class PxcChannel(
     private val onClientInfo: (JSONObject) -> Unit,
     /** Body for the reply to a car request, or null for an empty ack. */
     private val replyBody: (cmd: Int) -> ByteArray? = { null },
+    private val onHeartbeatTimeout: () -> Unit = {},
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : AdbTransport.StreamHandler {
 
     private val stateLock = Any()
@@ -40,6 +42,8 @@ class PxcChannel(
 
     private var heartbeat: Thread? = null
     @Volatile private var p2cStream: MirrorStream? = null
+    @Volatile private var lastP2cReplyAtMs = 0L
+    @Volatile private var heartbeatsSent = 0
 
     /** Sends a phone-to-car request on the P2C channel; false if it isn't open. */
     fun sendP2C(cmd: Int, body: ByteArray): Boolean {
@@ -56,11 +60,20 @@ class PxcChannel(
      */
     private fun startHeartbeat(stream: MirrorStream) {
         heartbeat?.interrupt()
+        lastP2cReplyAtMs = clockMs()
+        heartbeatsSent = 0
         heartbeat = Thread({
             try {
                 while (!stream.closed) {
+                    val now = clockMs()
+                    if (isHeartbeatTimedOut(now, lastP2cReplyAtMs, heartbeatsSent)) {
+                        logger.log("PXC P2C heartbeat timeout (${now - lastP2cReplyAtMs}ms without reply after $heartbeatsSent heartbeats)")
+                        onHeartbeatTimeout()
+                        break
+                    }
                     if (shouldSendHeartbeat(stream)) {
                         stream.write(head(HEARTBEAT, ByteArray(0), 0))
+                        heartbeatsSent++
                     }
                     Thread.sleep(1000)
                 }
@@ -126,6 +139,7 @@ class PxcChannel(
         }
         if (kind == P2C_CHANNEL) {
             // Replies to our requests; never answer these.
+            lastP2cReplyAtMs = clockMs()
             if (cmd != HEARTBEAT + 1) logger.log("PXC P2C reply 0x${hex(cmd)} len=${body.size}" + preview(body))
             return
         }
@@ -182,8 +196,17 @@ class PxcChannel(
         const val MAX_PACKET_BYTES = 1024 * 1024
         private const val DEFAULT_PREVIEW_LIMIT = 300
         private const val CLIENT_INFO_PREVIEW_LIMIT = 4096
+        internal const val HEARTBEAT_ACK_TIMEOUT_MS = 8_000L
 
         /** Avoid piling up stale heartbeats when the head unit's P2C stream is backed up. */
         internal fun shouldSendHeartbeat(stream: MirrorStream): Boolean = !stream.closed && stream.backlogBytes() == 0
+
+        /** Detects a half-dead link where P2C heartbeats go unanswered without raising EIO. */
+        internal fun isHeartbeatTimedOut(
+            nowMs: Long,
+            lastReplyAtMs: Long,
+            heartbeatsSent: Int,
+            timeoutMs: Long = HEARTBEAT_ACK_TIMEOUT_MS,
+        ): Boolean = heartbeatsSent >= 3 && lastReplyAtMs > 0L && (nowMs - lastReplyAtMs) >= timeoutMs
     }
 }

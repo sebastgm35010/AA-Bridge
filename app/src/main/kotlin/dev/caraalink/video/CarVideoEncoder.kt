@@ -38,17 +38,21 @@ class CarVideoEncoder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             // Keep keyframes frequent enough for fast decoder recovery without flooding CBR spikes on idle.
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
         }
 
     fun start() {
         val caps = runCatching { codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull()
+        // 1920-wide frames exceed Level 3.1. QDLink 1.9.8 switches to 4.0 there too.
+        val targetLevel = if (maxOf(width, height) >= 1920) {
+            MediaCodecInfo.CodecProfileLevel.AVCLevel4
+        } else {
+            MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        }
         val format = baseFormat().apply {
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-            // 1920-wide frames exceed Level 3.1. QDLink 1.9.8 switches to 4.0 there too.
-            val level = if (maxOf(width, height) >= 1920) MediaCodecInfo.CodecProfileLevel.AVCLevel4 else MediaCodecInfo.CodecProfileLevel.AVCLevel31
-            setInteger(MediaFormat.KEY_LEVEL, level)
+            setInteger(MediaFormat.KEY_LEVEL, targetLevel)
             if (caps?.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true) {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             }
@@ -73,6 +77,11 @@ class CarVideoEncoder(
                         buf.get(bytes)
                         val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                         val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                        if (isConfig) {
+                            parseSpsProfileAndLevel(bytes)?.let { (profile, level) ->
+                                log("encoder SPS: profile_idc=$profile level_idc=$level")
+                            }
+                        }
                         onFrame(bytes, isConfig, isKey)
                     }
                     codec.releaseOutputBuffer(index, false)
@@ -94,11 +103,22 @@ class CarVideoEncoder(
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
-            // Some encoders reject the baseline/level/CBR/low-latency hints; fall back to plain baseFormat().
-            log("encoder configure with hints failed, retrying plain: $e")
+            // Preserve Baseline + Level cap when CBR/low-latency hints are rejected; only fall back to bare baseFormat if needed.
+            log("encoder configure with hints failed, retrying level-capped format: $e")
             codec.reset()
             codec.setCallback(callback, handler)
-            codec.configure(baseFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val levelSafeFormat = baseFormat().apply {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                setInteger(MediaFormat.KEY_LEVEL, targetLevel)
+            }
+            try {
+                codec.configure(levelSafeFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e2: Exception) {
+                log("encoder configure with level cap failed, retrying plain: $e2")
+                codec.reset()
+                codec.setCallback(callback, handler)
+                codec.configure(baseFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
         }
         inputSurface = codec.createInputSurface()
         codec.start()
@@ -124,5 +144,29 @@ class CarVideoEncoder(
 
     companion object {
         private const val KEYFRAME_REQUEST_MIN_INTERVAL_MS = 700L
+
+        /** Extracts H.264 SPS (profile_idc, level_idc) from an Annex-B codec config buffer, or null if absent. */
+        internal fun parseSpsProfileAndLevel(annexB: ByteArray): Pair<Int, Int>? {
+            var i = 0
+            while (i <= annexB.size - 7) {
+                val startLen = when {
+                    annexB[i] == 0.toByte() && annexB[i + 1] == 0.toByte() && annexB[i + 2] == 0.toByte() && annexB[i + 3] == 1.toByte() -> 4
+                    annexB[i] == 0.toByte() && annexB[i + 1] == 0.toByte() && annexB[i + 2] == 1.toByte() -> 3
+                    else -> 0
+                }
+                if (startLen > 0) {
+                    val nalIndex = i + startLen
+                    if (nalIndex + 3 < annexB.size && (annexB[nalIndex].toInt() and 0x1F) == 7) {
+                        val profileIdc = annexB[nalIndex + 1].toInt() and 0xFF
+                        val levelIdc = annexB[nalIndex + 3].toInt() and 0xFF
+                        return profileIdc to levelIdc
+                    }
+                    i += startLen
+                } else {
+                    i++
+                }
+            }
+            return null
+        }
     }
 }

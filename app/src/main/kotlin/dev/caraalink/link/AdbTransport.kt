@@ -9,6 +9,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -133,12 +134,16 @@ class AdbTransport(
         }
     }
 
+    private class OutboundPacket(val header: ByteArray, val payload: ByteArray)
+
     private val running = AtomicBoolean(false)
     private val streams = ConcurrentHashMap<Int, Stream>()
     private val nextLocalId = AtomicInteger(1)
     private val writeLock = Any()
+    private val outbound = LinkedBlockingQueue<OutboundPacket>()
     @Volatile private var maxData = 4096
     private var readThread: Thread? = null
+    @Volatile private var writeThread: Thread? = null
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -173,6 +178,10 @@ class AdbTransport(
             // way out was force-quitting the app. Skip readLoop() entirely
             // when the handshake write itself never got through.
             if (sendZeroKick()) {
+                writeThread = Thread({
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                    writeLoop()
+                }, "AdbTransport-out").also { it.isDaemon = true; it.start() }
                 readLoop()
             } else {
                 // Phrasing matches UsbLinkForegroundService.isTransportIoFailure()
@@ -187,12 +196,21 @@ class AdbTransport(
     override fun stop(reason: String) {
         if (!running.compareAndSet(true, false)) return
         val openStreams = streams.values.toList()
-        // On graceful user stop, send best-effort CMD_CLSE so CarbitLink on the head unit
-        // releases its USB session cleanly without waiting for heartbeat timeout.
-        if (reason == "stopped by user") {
-            openStreams.forEach { s ->
-                runCatching { sendCloseBestEffort(s.localId, s.remoteId) }
-            }
+        writeThread?.interrupt()
+        outbound.clear()
+        // On graceful stop or watchdog reset, send best-effort CMD_CLSE + trailing 24-byte zero packet
+        // (matching CarbitLink libjadbd) on a bounded daemon thread so a stalled USB OUT fd can never hang stop().
+        if (reason == "stopped by user" || reason.startsWith("watchdog")) {
+            val closer = Thread({
+                runCatching {
+                    synchronized(writeLock) {
+                        openStreams.forEach { s -> sendCloseLocked(s.localId, s.remoteId) }
+                        conn.output.write(ByteArray(24))
+                        conn.output.flush()
+                    }
+                }
+            }, "AdbTransport-close").apply { isDaemon = true; start() }
+            runCatching { closer.join(CLOSE_FLUSH_TIMEOUT_MS) }
         }
         openStreams.forEach { it.closedByRemote() }
         conn.close()
@@ -201,13 +219,30 @@ class AdbTransport(
         onClosed(reason)
     }
 
-    private fun sendCloseBestEffort(localId: Int, remoteId: Int) {
+    private fun sendCloseLocked(localId: Int, remoteId: Int) {
         val header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(CMD_CLSE).putInt(localId).putInt(remoteId).putInt(0)
             .putInt(0).putInt(CMD_CLSE xor -1).array()
-        synchronized(writeLock) {
-            conn.output.write(header)
-            conn.output.flush()
+        conn.output.write(header)
+        conn.output.flush()
+    }
+
+    private fun writeLoop() {
+        try {
+            while (running.get()) {
+                val pkt = outbound.take()
+                synchronized(writeLock) {
+                    if (!running.get()) return
+                    conn.output.write(pkt.header)
+                    if (pkt.payload.isNotEmpty()) conn.output.write(pkt.payload)
+                    conn.output.flush()
+                }
+            }
+        } catch (_: InterruptedException) {
+        } catch (e: IOException) {
+            if (!running.get()) return
+            logger.log("write failed: ${e.message}")
+            Thread({ stop("write failed: ${e.message}") }, "AdbTransport-stop").start()
         }
     }
 
@@ -341,18 +376,7 @@ class AdbTransport(
             .putInt(cmd).putInt(arg0).putInt(arg1).putInt(payload.size)
             .putInt(payload.sumOf { it.toInt() and 0xFF })
             .putInt(cmd xor -1).array()
-        try {
-            synchronized(writeLock) {
-                if (!running.get()) return
-                conn.output.write(header)
-                if (payload.isNotEmpty()) conn.output.write(payload)
-                conn.output.flush()
-            }
-        } catch (e: IOException) {
-            if (!running.get()) return
-            logger.log("write failed: ${e.message}")
-            Thread({ stop("write failed: ${e.message}") }, "AdbTransport-stop").start()
-        }
+        outbound.offer(OutboundPacket(header, payload))
     }
 
     internal fun headerValid(b: ByteArray, offset: Int = 0): Boolean {
@@ -372,6 +396,7 @@ class AdbTransport(
     companion object {
         private const val TAG = "AdbTransport"
         private const val ZERO_KICK_ENODEV_ABORT = 3
+        private const val CLOSE_FLUSH_TIMEOUT_MS = 250L
         private const val VERSION = 0x01000000
         private const val VERSION_SKIP_CHECKSUM = 0x01000001
         internal const val MAX_ADB_PAYLOAD = 2 * 1024 * 1024

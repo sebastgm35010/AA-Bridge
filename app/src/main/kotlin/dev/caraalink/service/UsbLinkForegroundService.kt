@@ -107,10 +107,22 @@ class UsbLinkForegroundService : Service() {
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (ConnectionStateHolder.snapshot.link == CarLink.WIRELESS) {
-                Log.i(TAG, "USB_ACCESSORY_DETACHED ignored during active Wi-Fi session")
+                Log.i(TAG, "${intent.action} ignored during active Wi-Fi session")
                 return
             }
-            Log.i(TAG, "USB_ACCESSORY_DETACHED -- stopping in 30s unless reattached")
+            val isPowerDisconnect = intent.action == Intent.ACTION_POWER_DISCONNECTED
+            if (isPowerDisconnect && session == null && pendingAccessory == null && transportReconnectRunnable == null) {
+                return
+            }
+            val graceMs = if (isPowerDisconnect) 15_000L else 30_000L
+            Log.i(
+                TAG,
+                if (isPowerDisconnect) {
+                    "ACTION_POWER_DISCONNECTED -- cable power lost, stopping in 15s unless reattached"
+                } else {
+                    "USB_ACCESSORY_DETACHED -- stopping in 30s unless reattached"
+                },
+            )
             accessoryDetached = true
             detachStopRunnable?.let { handler.removeCallbacks(it) }
             val runnable = Runnable {
@@ -123,12 +135,12 @@ class UsbLinkForegroundService : Service() {
                     accessoryDetached = false
                     return@Runnable
                 }
-                Log.i(TAG, "detachStopRunnable: still unplugged after 30s, stopping")
+                Log.i(TAG, "detachStopRunnable: still unplugged after ${graceMs / 1000}s, stopping")
                 stopping = true
                 stopSelfCleanly(resetToDisconnected = true)
             }
             detachStopRunnable = runnable
-            handler.postDelayed(runnable, 30_000L)
+            handler.postDelayed(runnable, graceMs)
         }
     }
 
@@ -146,7 +158,9 @@ class UsbLinkForegroundService : Service() {
             addAction(Intent.ACTION_USER_PRESENT)
         })
         ConnectionStateHolder.addListener(stateListener)
-        val filter = IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+        val filter = IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED).apply {
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(detachReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {

@@ -96,7 +96,12 @@ class CarSession(
     }
 
     private fun channels(): (String) -> AdbTransport.StreamHandler? {
-        val pxc = PxcChannel(logger, { info -> onClientInfo(info) }, features::replyBody).also { this.pxc = it }
+        val pxc = PxcChannel(
+            logger = logger,
+            onClientInfo = { info -> onClientInfo(info) },
+            replyBody = features::replyBody,
+            onHeartbeatTimeout = { transport?.stop("watchdog: PXC heartbeat timeout") },
+        ).also { this.pxc = it }
         val ctrl = MirrorControlChannel(logger, this, context)
         val data = MirrorDataChannel(logger, this)
         return { service ->
@@ -597,7 +602,8 @@ class CarSession(
     private fun sendFrameLocked(stream: MirrorStream, frame: ByteArray) {
         val cfg = codecConfig
         if (!configSent && cfg != null) {
-            stream.write(MirrorDataChannel.frame(cfg) + MirrorDataChannel.frame(frame))
+            val combineConfig = transport !is QdTransport
+            stream.write(buildMirrorFramePacket(cfg, frame, combineConfig))
             configSent = true
         } else {
             stream.write(MirrorDataChannel.frame(frame))
@@ -693,6 +699,15 @@ class CarSession(
         /** Reconnect backoff that long means Android Auto's server is gone, not just restarting. */
         internal fun lostServer(connectionActive: Boolean, inactiveForMs: Long): Boolean =
             !connectionActive && inactiveForMs >= LOST_SERVER_MS
+
+        /** CarbitLink expects SPS/PPS + IDR under one length header per 0x72 pull; QDLink splits NAL 7 separately. */
+        internal fun buildMirrorFramePacket(codecConfig: ByteArray?, frame: ByteArray, combineConfig: Boolean): ByteArray =
+            if (codecConfig != null) {
+                if (combineConfig) MirrorDataChannel.frame(codecConfig + frame)
+                else MirrorDataChannel.frame(codecConfig) + MirrorDataChannel.frame(frame)
+            } else {
+                MirrorDataChannel.frame(frame)
+            }
 
         /** True when CONFIG_CAPTURE ran or data stream closed and tcp:10920 did not reopen before the timeout. */
         internal fun noVideoStreamTimedOut(released: Boolean, hasDataStream: Boolean, hasTransport: Boolean): Boolean =
