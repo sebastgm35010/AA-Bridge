@@ -39,7 +39,7 @@ class CarVideoEncoder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             // Keep keyframes frequent enough for fast decoder recovery without flooding CBR spikes on idle.
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
         }
 
@@ -58,6 +58,10 @@ class CarVideoEncoder(
             if (caps?.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true) {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+            setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                 caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
             ) {

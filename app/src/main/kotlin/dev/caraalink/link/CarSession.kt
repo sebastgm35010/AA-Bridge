@@ -84,7 +84,13 @@ class CarSession(
         transport = if (accessory.manufacturer == QdTransport.MANUFACTURER) {
             QdTransport(conn, logger, this, ::onTransportClosed).also { it.start() }
         } else {
-            AdbTransport(conn, logger, channels(), ::onTransportClosed).also { it.start() }
+            AdbTransport(
+                conn,
+                logger,
+                channels(),
+                ::onTransportClosed,
+                forceLegacyMaxData = dev.caraalink.settings.AppSettings.usbForceLegacy4k(context),
+            ).also { it.start() }
         }
         return true
     }
@@ -429,9 +435,8 @@ class CarSession(
         val previous = this.config
         this.config = config
         CarScreenInfo.update(config.width, config.height)
-        val fps = if (config.wantFps > 0) config.wantFps else 30
-        // Keep ~15% CBR headroom under the head unit's target so hardware encoder spikes (e.g. QTI 5.5-6.6 Mbps)
-        // don't exceed CarbitLink's decoder/USB cap (~4.19 Mbps).
+        val fps = if (config.wantFps > 0) config.wantFps else PULL_MODE_FPS
+        // Keep ~40% CBR headroom under the head unit's target so QTI bursts don't saturate USB AOA.
         val bitRate = safeEncoderBitrate(
             carBitRate = config.bitRate,
             userBitRateKbps = dev.caraalink.settings.AppSettings.videoBitrateKbps(context),
@@ -659,9 +664,10 @@ class CarSession(
     companion object {
         private const val TAG = "CarSession"
         private const val APPSTATUS_BACKGROUND = 0x20030
-        private const val MAX_PULL_QUEUE = 2
-        private const val MIN_VIDEO_BITRATE = 2_000_000
-        private const val MAX_VIDEO_BITRATE = 8_000_000
+        private const val PULL_MODE_FPS = 24
+        private const val MAX_PULL_QUEUE = 3
+        private const val MIN_VIDEO_BITRATE = 1_800_000
+        private const val MAX_VIDEO_BITRATE = 6_000_000
         private const val PULL_RESUME_KEYFRAME_MS = 3_000L
         private const val ENCODER_STALL_MS = 200L
         private const val NO_VIDEO_STREAM_MS = 20_000L
@@ -676,7 +682,7 @@ class CarSession(
         private const val NOT_RESPONDING_RETRY_MS = 5_000L
 
         private const val LOST_SERVER_MS = 30_000L
-        internal const val PULL_STALL_TIMEOUT_MS = 10_000L
+        internal const val PULL_STALL_TIMEOUT_MS = 12_000L
 
         internal fun pullStreamStalled(
             released: Boolean,
@@ -688,7 +694,7 @@ class CarSession(
 
         internal fun safeEncoderBitrate(carBitRate: Int, userBitRateKbps: Int): Int {
             if (carBitRate > 0) {
-                val capped = (carBitRate * 80L / 100L).toInt()
+                val capped = (carBitRate * 60L / 100L).toInt()
                 return capped.coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)
             }
             return (userBitRateKbps * 1000).coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)

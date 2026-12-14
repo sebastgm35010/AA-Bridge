@@ -1,14 +1,17 @@
 package dev.caraalink.link
 
+import dev.caraalink.aa.AaServiceDiscovery
 import dev.caraalink.video.CarDisplay
 import dev.caraalink.video.CarScreen
 import dev.caraalink.video.CarVideoEncoder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.TimeZone
@@ -17,7 +20,7 @@ class CarSessionWatchdogTest {
 
     @Test
     fun safeBitrateLeavesCbrHeadroomUnderCarbitLimit() {
-        assertEquals(3_355_443, CarSession.safeEncoderBitrate(carBitRate = 4_194_304, userBitRateKbps = 6_000))
+        assertEquals(2_516_582, CarSession.safeEncoderBitrate(carBitRate = 4_194_304, userBitRateKbps = 6_000))
         assertEquals(4_000_000, CarSession.safeEncoderBitrate(carBitRate = 0, userBitRateKbps = 4_000))
     }
 
@@ -83,9 +86,10 @@ class CarSessionWatchdogTest {
     @Test
     fun pxcHeartbeatTimeoutRequiresBothThreeSentAndElapsedThreshold() {
         assertFalse(PxcChannel.isHeartbeatTimedOut(nowMs = 20_000L, lastReplyAtMs = 1_000L, heartbeatsSent = 2))
-        assertFalse(PxcChannel.isHeartbeatTimedOut(nowMs = 8_999L, lastReplyAtMs = 1_000L, heartbeatsSent = 3))
+        assertFalse(PxcChannel.isHeartbeatTimedOut(nowMs = 10_999L, lastReplyAtMs = 1_000L, heartbeatsSent = 3))
         assertFalse(PxcChannel.isHeartbeatTimedOut(nowMs = 20_000L, lastReplyAtMs = 0L, heartbeatsSent = 5))
-        assertTrue(PxcChannel.isHeartbeatTimedOut(nowMs = 9_000L, lastReplyAtMs = 1_000L, heartbeatsSent = 3))
+        assertTrue(PxcChannel.isHeartbeatTimedOut(nowMs = 11_000L, lastReplyAtMs = 1_000L, heartbeatsSent = 3))
+        assertTrue(PxcChannel.isHeartbeatTimedOut(nowMs = 11_000L, lastReplyAtMs = 1_000L, heartbeatsSent = 1, awaitingReply = true))
     }
 
     @Test
@@ -100,20 +104,80 @@ class CarSessionWatchdogTest {
         assertNull(CarVideoEncoder.parseSpsProfileAndLevel(nonSps))
     }
 
+    private fun adbPacket(cmd: Int, arg0: Int, arg1: Int, payload: ByteArray): ByteArray {
+        val hdr = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(cmd).putInt(arg0).putInt(arg1).putInt(payload.size)
+            .putInt(AdbTransport.computeDataCheck(payload, skipChecksum = false))
+            .putInt(cmd xor -1).array()
+        return hdr + payload
+    }
+
     @Test
-    fun usbChunkLengthNeverHitsExact64ByteMultiple() {
-        assertEquals(16380, AdbTransport.safeUsbChunkLength(16384, 16384))
-        assertEquals(4092, AdbTransport.safeUsbChunkLength(4096, 16384))
-        assertEquals(508, AdbTransport.safeUsbChunkLength(512, 16384))
-        assertEquals(60, AdbTransport.safeUsbChunkLength(64, 16384))
-        assertEquals(1000, AdbTransport.safeUsbChunkLength(1000, 16384))
-        assertEquals(24, AdbTransport.safeUsbChunkLength(24, 16384))
-        assertEquals(4, AdbTransport.safeUsbChunkLength(4, 16384))
-        for (n in 1..20_000) {
-            val len = AdbTransport.safeUsbChunkLength(n, 16384)
-            assertTrue("length $len out of range for $n", len in 1..minOf(n, 16384))
-            assertTrue("length $len divisible by 64 for $n", len % 64 != 0)
-        }
+    fun chunkLengthUsesExactMaxDataWithoutSplitting() {
+        assertEquals(16384, AdbTransport.chunkLength(20_000, 16384))
+        assertEquals(16384, AdbTransport.chunkLength(16384, 16384))
+        assertEquals(4096, AdbTransport.chunkLength(10_000, 4096))
+        assertEquals(512, AdbTransport.chunkLength(512, 16384))
+        assertEquals(4, AdbTransport.chunkLength(4, 16384))
+    }
+
+    @Test
+    fun computeDataCheckZeroesChecksumWhenSkipping() {
+        val payload = byteArrayOf(10, 20, 30, 0xFF.toByte())
+        assertEquals(0, AdbTransport.computeDataCheck(payload, skipChecksum = true))
+        assertEquals(10 + 20 + 30 + 255, AdbTransport.computeDataCheck(payload, skipChecksum = false))
+    }
+
+    @Test
+    fun readExactPacketReadsMultiPacketAndResyncsGarbage() {
+        val p1Data = ByteArray(512) { (it and 0x7F).toByte() }
+        val streamBytes = byteArrayOf(0x12, 0x34, 0x56) +
+            adbPacket(AdbTransport.CMD_WRTE, 9, 1, p1Data) +
+            adbPacket(AdbTransport.CMD_OKAY, 9, 1, ByteArray(0))
+        val input = ByteArrayInputStream(streamBytes)
+        val headerBuf = ByteArray(24)
+        var skippedTotal = 0
+
+        val pkt1 = AdbTransport.readExactPacket(input, headerBuf) { skippedTotal += it }
+        assertNotNull(pkt1)
+        assertEquals(3, skippedTotal)
+        assertEquals(AdbTransport.CMD_WRTE, pkt1!!.cmd)
+        assertEquals(9, pkt1.arg0)
+        assertEquals(1, pkt1.arg1)
+        assertArrayEquals(p1Data, pkt1.payload)
+
+        val pkt2 = AdbTransport.readExactPacket(input, headerBuf) { skippedTotal += it }
+        assertNotNull(pkt2)
+        assertEquals(AdbTransport.CMD_OKAY, pkt2!!.cmd)
+        assertEquals(0, pkt2.payload.size)
+        assertNull(AdbTransport.readExactPacket(input, headerBuf))
+    }
+
+    @Test
+    fun geely720pAutoCropAndTouchMapMatchDisplayEdges() {
+        val (wm, hm) = AaServiceDiscovery.autoMargin(AaServiceDiscovery.AaResolution.R1280X720, carWidth = 1920, carHeight = 640)
+        assertEquals(0, wm)
+        assertEquals(294, hm)
+        assertEquals(
+            0 to 0,
+            CarDisplay.mapAaTouch(
+                x = 0f, y = 0f,
+                displayWidth = 1920, displayHeight = 640,
+                videoWidth = 1280, videoHeight = 720,
+                widthMargin = wm, heightMargin = hm,
+                fillMode = false,
+            ),
+        )
+        assertEquals(
+            1279 to 425,
+            CarDisplay.mapAaTouch(
+                x = 1919f, y = 639f,
+                displayWidth = 1920, displayHeight = 640,
+                videoWidth = 1280, videoHeight = 720,
+                widthMargin = wm, heightMargin = hm,
+                fillMode = false,
+            ),
+        )
     }
 
     @Test
@@ -121,8 +185,8 @@ class CarSessionWatchdogTest {
         assertFalse(CarSession.pullStreamStalled(released = true, hasDataStream = true, frameRequests = 10, stalledMs = 15_000))
         assertFalse(CarSession.pullStreamStalled(released = false, hasDataStream = false, frameRequests = 10, stalledMs = 15_000))
         assertFalse(CarSession.pullStreamStalled(released = false, hasDataStream = true, frameRequests = 0, stalledMs = 15_000))
-        assertFalse(CarSession.pullStreamStalled(released = false, hasDataStream = true, frameRequests = 10, stalledMs = 9_999))
-        assertTrue(CarSession.pullStreamStalled(released = false, hasDataStream = true, frameRequests = 10, stalledMs = 10_000))
+        assertFalse(CarSession.pullStreamStalled(released = false, hasDataStream = true, frameRequests = 10, stalledMs = 11_999))
+        assertTrue(CarSession.pullStreamStalled(released = false, hasDataStream = true, frameRequests = 10, stalledMs = 12_000))
     }
 
     @Test

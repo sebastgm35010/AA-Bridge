@@ -70,7 +70,7 @@
             android:key="video_downscale_720p"
             android:title="Downscale resolution"
             android:summary="Send AA a 720p frame instead of 1080p -- fewer pixels for the same adaptive bitrate to cover, less blocky. Separate from Custom resolution below."
-            android:defaultValue="false" />
+            android:defaultValue="true" />
         <ListPreference
             android:key="aa_fill_mode"
             android:title="Car screen fill"
@@ -98,6 +98,13 @@
             android:title="Auto-reconnect"
             android:summary="Reconnect automatically if the USB link drops"
             android:defaultValue="true" />
+        <ListPreference
+            android:key="usb_adb_max_data"
+            android:title="USB ADB packet size"
+            android:summary="Auto uses 16 KB like official CarbitLink; switch to Legacy 4 KB if USB stalls mid-session"
+            android:entries="@array/usb_adb_max_data_entries"
+            android:entryValues="@array/usb_adb_max_data_values"
+            android:defaultValue="auto" />
         <ListPreference
             android:key="usb_role_override"
             android:title="USB role override (debug)"

@@ -115,6 +115,9 @@ object AppSettings {
     fun autoReconnectUsb(context: Context): Boolean =
         prefs(context).getBoolean("auto_reconnect_usb", true)
 
+    fun usbForceLegacy4k(context: Context): Boolean =
+        prefs(context).getString("usb_adb_max_data", "auto") == "4096"
+
     /** Debug-only. USB role is CONFIRMED (phone = accessory) — see claude/roadmap.md. */
     fun usbRoleOverride(context: Context): UsbRoleOverride =
         when (prefs(context).getString("usb_role_override", "auto")) {
@@ -154,14 +157,14 @@ object AppSettings {
      * Custom resolution still wins outright when it's set.
      */
     fun videoDownscale720p(context: Context): Boolean =
-        prefs(context).getBoolean("video_downscale_720p", false)
+        prefs(context).getBoolean("video_downscale_720p", true)
 
-    /** Sets 1080p at 30 fps once for modern phones / Geely 1920px wide display. */
+    /** Sets 720p at 30 fps once for thermal headroom on Geely wide display (auto-crop keeps ~541dp scale). */
     fun applyFastVideoDefaults(context: Context) {
         val p = prefs(context)
-        if (p.getBoolean("geely_video_defaults_v1", false)) return
-        p.edit().putBoolean("video_downscale_720p", false).putString("video_frame_rate", "30")
-            .putBoolean("geely_video_defaults_v1", true).apply()
+        if (p.getBoolean("geely_video_defaults_v2", false)) return
+        p.edit().putBoolean("video_downscale_720p", true).putString("video_frame_rate", "30")
+            .putBoolean("geely_video_defaults_v2", true).apply()
     }
 
     /**

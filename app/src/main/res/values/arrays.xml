@@ -75,4 +75,13 @@
         <item>accessory</item>
         <item>host</item>
     </string-array>
+
+    <string-array name="usb_adb_max_data_entries">
+        <item>Auto (16 KB, CarbitLink)</item>
+        <item>Legacy 4 KB (ADB v1)</item>
+    </string-array>
+    <string-array name="usb_adb_max_data_values">
+        <item>auto</item>
+        <item>4096</item>
+    </string-array>
 </resources>

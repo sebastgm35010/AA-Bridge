@@ -205,9 +205,9 @@ class PxcChannel(
         const val MAX_PACKET_BYTES = 1024 * 1024
         private const val DEFAULT_PREVIEW_LIMIT = 300
         private const val CLIENT_INFO_PREVIEW_LIMIT = 4096
-        internal const val HEARTBEAT_ACK_TIMEOUT_MS = 8_000L
+        internal const val HEARTBEAT_ACK_TIMEOUT_MS = 10_000L
         private const val HEARTBEAT_INTERVAL_MS = 2_000L
-        private const val HEARTBEAT_POLL_MS = 1_000L
+        private const val HEARTBEAT_POLL_MS = 500L
 
         /** Avoid piling up stale heartbeats when the head unit's P2C stream is backed up. */
         internal fun shouldSendHeartbeat(stream: MirrorStream): Boolean = !stream.closed && stream.backlogBytes() == 0
