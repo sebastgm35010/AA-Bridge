@@ -9,9 +9,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Device side of the ADB-over-AOA link the head unit speaks. Wire behaviour
@@ -93,8 +93,8 @@ class AdbTransport(
                     activeMessage = msg
                     activeOffset = 0
                 }
-                val chunkMax = maxData.coerceAtLeast(1)
-                val n = minOf(chunkMax, msg.bytes.size - activeOffset)
+                val remaining = msg.bytes.size - activeOffset
+                val n = safeUsbChunkLength(remaining, maxData)
                 val slice = msg.bytes.copyOfRange(activeOffset, activeOffset + n)
                 activeOffset += n
                 if (activeOffset >= msg.bytes.size) {
@@ -105,7 +105,7 @@ class AdbTransport(
                 canSend = false
                 slice
             }
-            sendPacket(CMD_WRTE, localId, remoteId, chunk)
+            sendPacket(CMD_WRTE, localId, remoteId, chunk, highPriority = service != VIDEO_SERVICE)
         }
 
         fun close() {
@@ -140,7 +140,10 @@ class AdbTransport(
     private val streams = ConcurrentHashMap<Int, Stream>()
     private val nextLocalId = AtomicInteger(1)
     private val writeLock = Any()
-    private val outbound = LinkedBlockingQueue<OutboundPacket>()
+    private val queueLock = ReentrantLock()
+    private val queueNotEmpty = queueLock.newCondition()
+    private val controlOutbound = ArrayDeque<OutboundPacket>()
+    private val videoOutbound = ArrayDeque<OutboundPacket>()
     @Volatile private var maxData = 4096
     private var readThread: Thread? = null
     @Volatile private var writeThread: Thread? = null
@@ -196,8 +199,15 @@ class AdbTransport(
     override fun stop(reason: String) {
         if (!running.compareAndSet(true, false)) return
         val openStreams = streams.values.toList()
+        queueLock.lock()
+        try {
+            controlOutbound.clear()
+            videoOutbound.clear()
+            queueNotEmpty.signalAll()
+        } finally {
+            queueLock.unlock()
+        }
         writeThread?.interrupt()
-        outbound.clear()
         // On graceful stop or watchdog reset, send best-effort CMD_CLSE + trailing 24-byte zero packet
         // (matching CarbitLink libjadbd) on a bounded daemon thread so a stalled USB OUT fd can never hang stop().
         if (reason == "stopped by user" || reason.startsWith("watchdog")) {
@@ -227,10 +237,23 @@ class AdbTransport(
         conn.output.flush()
     }
 
+    private fun takeNextOutbound(): OutboundPacket? {
+        queueLock.lock()
+        try {
+            while (running.get() && controlOutbound.isEmpty() && videoOutbound.isEmpty()) {
+                queueNotEmpty.await()
+            }
+            if (!running.get()) return null
+            return controlOutbound.poll() ?: videoOutbound.poll()
+        } finally {
+            queueLock.unlock()
+        }
+    }
+
     private fun writeLoop() {
         try {
             while (running.get()) {
-                val pkt = outbound.take()
+                val pkt = takeNextOutbound() ?: break
                 synchronized(writeLock) {
                     if (!running.get()) return
                     conn.output.write(pkt.header)
@@ -370,13 +393,21 @@ class AdbTransport(
         }
     }
 
-    private fun sendPacket(cmd: Int, arg0: Int, arg1: Int, payload: ByteArray) {
+    private fun sendPacket(cmd: Int, arg0: Int, arg1: Int, payload: ByteArray, highPriority: Boolean = true) {
         if (!running.get()) return
         val header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(cmd).putInt(arg0).putInt(arg1).putInt(payload.size)
             .putInt(payload.sumOf { it.toInt() and 0xFF })
             .putInt(cmd xor -1).array()
-        outbound.offer(OutboundPacket(header, payload))
+        queueLock.lock()
+        try {
+            if (!running.get()) return
+            if (highPriority) controlOutbound.offer(OutboundPacket(header, payload))
+            else videoOutbound.offer(OutboundPacket(header, payload))
+            queueNotEmpty.signal()
+        } finally {
+            queueLock.unlock()
+        }
     }
 
     internal fun headerValid(b: ByteArray, offset: Int = 0): Boolean {
@@ -395,12 +426,23 @@ class AdbTransport(
 
     companion object {
         private const val TAG = "AdbTransport"
+        private const val VIDEO_SERVICE = "tcp:10920"
         private const val ZERO_KICK_ENODEV_ABORT = 3
         private const val CLOSE_FLUSH_TIMEOUT_MS = 250L
         private const val VERSION = 0x01000000
         private const val VERSION_SKIP_CHECKSUM = 0x01000001
         internal const val MAX_ADB_PAYLOAD = 2 * 1024 * 1024
         internal const val MAX_STREAM_QUEUE_BYTES = 4 * 1024 * 1024
+
+        /**
+         * Avoids USB bulk writes whose payload length is an exact multiple of 64 bytes
+         * (covers 64B/512B/1024B wMaxPacketSize). Android f_accessory does not emit a
+         * trailing ZLP, so stepping back by 4 bytes guarantees a hardware short packet.
+         */
+        internal fun safeUsbChunkLength(remaining: Int, maxData: Int): Int {
+            val capped = minOf(remaining, maxData.coerceAtLeast(1))
+            return if (capped >= 64 && capped % 64 == 0) capped - 4 else capped
+        }
         private val EMPTY = ByteArray(0)
         private val BANNER = "device::ro.product.name=jadbd".toByteArray(Charsets.US_ASCII)
 

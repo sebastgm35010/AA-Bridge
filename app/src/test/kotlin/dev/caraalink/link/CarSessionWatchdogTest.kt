@@ -1,5 +1,6 @@
 package dev.caraalink.link
 
+import dev.caraalink.video.CarDisplay
 import dev.caraalink.video.CarScreen
 import dev.caraalink.video.CarVideoEncoder
 import org.junit.Assert.assertArrayEquals
@@ -10,12 +11,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.TimeZone
 
 class CarSessionWatchdogTest {
 
     @Test
     fun safeBitrateLeavesCbrHeadroomUnderCarbitLimit() {
-        assertEquals(3_565_158, CarSession.safeEncoderBitrate(carBitRate = 4_194_304, userBitRateKbps = 6_000))
+        assertEquals(3_355_443, CarSession.safeEncoderBitrate(carBitRate = 4_194_304, userBitRateKbps = 6_000))
         assertEquals(4_000_000, CarSession.safeEncoderBitrate(carBitRate = 0, userBitRateKbps = 4_000))
     }
 
@@ -96,5 +98,91 @@ class CarSessionWatchdogTest {
 
         val nonSps = byteArrayOf(0, 0, 0, 1, 0x65, 0x11, 0x22, 0x33)
         assertNull(CarVideoEncoder.parseSpsProfileAndLevel(nonSps))
+    }
+
+    @Test
+    fun usbChunkLengthNeverHitsExact64ByteMultiple() {
+        assertEquals(16380, AdbTransport.safeUsbChunkLength(16384, 16384))
+        assertEquals(4092, AdbTransport.safeUsbChunkLength(4096, 16384))
+        assertEquals(508, AdbTransport.safeUsbChunkLength(512, 16384))
+        assertEquals(60, AdbTransport.safeUsbChunkLength(64, 16384))
+        assertEquals(1000, AdbTransport.safeUsbChunkLength(1000, 16384))
+        assertEquals(24, AdbTransport.safeUsbChunkLength(24, 16384))
+        assertEquals(4, AdbTransport.safeUsbChunkLength(4, 16384))
+        for (n in 1..20_000) {
+            val len = AdbTransport.safeUsbChunkLength(n, 16384)
+            assertTrue("length $len out of range for $n", len in 1..minOf(n, 16384))
+            assertTrue("length $len divisible by 64 for $n", len % 64 != 0)
+        }
+    }
+
+    @Test
+    fun pullStreamStallWatchdogRequiresActiveRequestedStreamAndElapsedTimeout() {
+        assertFalse(CarSession.pullStreamStalled(released = true, hasDataStream = true, frameRequests = 10, stalledMs = 15_000))
+        assertFalse(CarSession.pullStreamStalled(released = false, hasDataStream = false, frameRequests = 10, stalledMs = 15_000))
+        assertFalse(CarSession.pullStreamStalled(released = false, hasDataStream = true, frameRequests = 0, stalledMs = 15_000))
+        assertFalse(CarSession.pullStreamStalled(released = false, hasDataStream = true, frameRequests = 10, stalledMs = 9_999))
+        assertTrue(CarSession.pullStreamStalled(released = false, hasDataStream = true, frameRequests = 10, stalledMs = 10_000))
+    }
+
+    @Test
+    fun qualcommEncoderDetectionMatchesQtiAndQcomOnly() {
+        assertTrue(CarVideoEncoder.isQualcommEncoder("c2.qti.avc.encoder"))
+        assertTrue(CarVideoEncoder.isQualcommEncoder("OMX.qcom.video.encoder.avc"))
+        assertFalse(CarVideoEncoder.isQualcommEncoder("OMX.sprd.h264.encoder"))
+        assertFalse(CarVideoEncoder.isQualcommEncoder("c2.android.avc.encoder"))
+    }
+
+    @Test
+    fun mapsGeelyTouchesWithoutLooperHop() {
+        assertEquals(
+            680 to 252,
+            CarDisplay.mapAaTouch(
+                x = 680f, y = 252f,
+                displayWidth = 1920, displayHeight = 640,
+                videoWidth = 1920, videoHeight = 1080,
+                widthMargin = 0, heightMargin = 440,
+                fillMode = false,
+            ),
+        )
+        assertEquals(
+            0 to 0,
+            CarDisplay.mapAaTouch(
+                x = 0f, y = 0f,
+                displayWidth = 1920, displayHeight = 640,
+                videoWidth = 1920, videoHeight = 1080,
+                widthMargin = 0, heightMargin = 440,
+                fillMode = false,
+            ),
+        )
+        assertEquals(
+            1919 to 639,
+            CarDisplay.mapAaTouch(
+                x = 1919f, y = 639f,
+                displayWidth = 1920, displayHeight = 640,
+                videoWidth = 1920, videoHeight = 1080,
+                widthMargin = 0, heightMargin = 440,
+                fillMode = false,
+            ),
+        )
+        assertEquals(
+            1919 to 1079,
+            CarDisplay.mapAaTouch(
+                x = 2500f, y = 2000f,
+                displayWidth = 1920, displayHeight = 640,
+                videoWidth = 1920, videoHeight = 1080,
+                widthMargin = 0, heightMargin = 0,
+                fillMode = true,
+            ),
+        )
+    }
+
+    @Test
+    fun buildsSyncTimePayloadWithTimezoneOffset() {
+        val tz = TimeZone.getTimeZone("America/Lima")
+        val fields = CarFeatures.syncTimeFields(nowMs = 1_700_000_000_000L, timeZone = tz)
+        assertEquals(1_700_000_000_000L, fields.time)
+        assertEquals(1_700_000_000_000L - 5 * 3_600_000L, fields.currentTime)
+        assertEquals("America/Lima", fields.currentTimeZone)
     }
 }

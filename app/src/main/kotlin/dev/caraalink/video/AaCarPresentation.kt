@@ -90,7 +90,7 @@ class AaCarPresentation(
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> 1
                 MotionEvent.ACTION_MOVE -> {
                     val now = android.os.SystemClock.uptimeMillis()
-                    if (now - lastMoveAt < 30) return@setOnTouchListener true
+                    if (now - lastMoveAt < 16) return@setOnTouchListener true
                     lastMoveAt = now
                     2
                 }
@@ -123,7 +123,7 @@ class AaCarPresentation(
             // coords, view size, and the resulting video-pixel coords. Next
             // capture, compare the logged (x,y) for a tap on a known AA
             // button against that button's real on-screen position.
-            if (action == 0) {
+            if (action == 0 && dev.caraalink.settings.AppSettings.verboseLogging(context)) {
                 touchLogger.log("DOWN rawX=${ev.getX(0)} rawY=${ev.getY(0)} viewW=${v.width} viewH=${v.height} " +
                     "videoW=$videoWidth videoH=$videoHeight widthMargin=$widthMargin heightMargin=$heightMargin " +
                     "-> mappedX=${pointers[0].first} mappedY=${pointers[0].second}")

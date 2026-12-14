@@ -68,8 +68,9 @@ class AaTlsChannel(
         body.copyInto(plain, 2)
         val cipher = wrap(plain)
         val frame = AaFraming.frame(channelId, AaFraming.FRAME_BULK, AaFraming.ENCRYPTION_ENCRYPTED, messageType, cipher)
-        // One ack per video/audio frame is dozens of lines a second; failures are still logged by the caller.
-        if (messageId != AaFraming.MSG_AV_MEDIA_ACK) {
+        // One ack or touch report per event means dozens of synchronous file opens/writes per second,
+        // blocking @Synchronized unwrap() and touch latency; keep logging for low-volume control messages.
+        if (messageId != AaFraming.MSG_AV_MEDIA_ACK && channelId != AaServiceDiscovery.CHANNEL_INPUT_SOURCE) {
             logger.log(
                 "TX ${AaFraming.controlMessageName(messageId)} on ${AaFraming.channelName(channelId)} " +
                     "encrypted plain=${plain.size}B cipher=${cipher.size}B",

@@ -38,10 +38,11 @@ class AaVideoDecoder(private val width: Int, private val height: Int) {
         ) {
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
         val inputs = LinkedBlockingQueue<Int>()
         val t = HandlerThread("AaVideoDecoder", Process.THREAD_PRIORITY_URGENT_DISPLAY).also { it.start() }
         // Async mode shows each frame as soon as it's decoded, instead of when the next frame is fed in.
-        c.setCallback(object : MediaCodec.Callback() {
+        val callback = object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
                 inputs.offer(index)
             }
@@ -55,8 +56,24 @@ class AaVideoDecoder(private val width: Int, private val height: Int) {
             }
 
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
-        }, Handler(t.looper))
-        c.configure(format, surface, null, 0)
+        }
+        val handler = Handler(t.looper)
+        c.setCallback(callback, handler)
+        try {
+            c.configure(format, surface, null, 0)
+        } catch (e: Exception) {
+            Log.w(TAG, "decoder configure with KEY_PRIORITY failed, retrying without priority", e)
+            c.reset()
+            c.setCallback(callback, handler)
+            val fallbackFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+            ) {
+                fallbackFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            c.configure(fallbackFormat, surface, null, 0)
+        }
         c.start()
         codec = c
         thread = t

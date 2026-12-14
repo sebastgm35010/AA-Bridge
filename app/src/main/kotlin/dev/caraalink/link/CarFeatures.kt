@@ -46,6 +46,7 @@ class CarFeatures(private val context: Context) {
     fun replyBody(cmd: Int): ByteArray? = when (cmd) {
         QUERY_GPS -> gps().toString().toByteArray(Charsets.UTF_8)
         CHECK_NETWORK -> JSONObject().put("status", if (online()) 1 else 0).toString().toByteArray(Charsets.UTF_8)
+        SYNC_TIME -> syncTimeJson().toString().toByteArray(Charsets.UTF_8)
         else -> null
     }
 
@@ -75,6 +76,30 @@ class CarFeatures(private val context: Context) {
 
     companion object {
         const val QUERY_GPS = 0x10430
+        const val SYNC_TIME = 0x10450
         const val CHECK_NETWORK = 0x10750
+
+        internal data class SyncTimePayload(val time: Long, val currentTime: Long, val currentTimeZone: String)
+
+        internal fun syncTimeFields(
+            nowMs: Long = System.currentTimeMillis(),
+            timeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+        ): SyncTimePayload = SyncTimePayload(
+            time = nowMs,
+            currentTime = nowMs + timeZone.getOffset(nowMs),
+            currentTimeZone = timeZone.id,
+        )
+
+        /** Matches CarbitLink ECP_C2P_SYNC_TIME (h4/l0.java) payload shape. */
+        internal fun syncTimeJson(
+            nowMs: Long = System.currentTimeMillis(),
+            timeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+        ): JSONObject {
+            val fields = syncTimeFields(nowMs, timeZone)
+            return JSONObject()
+                .put("time", fields.time)
+                .put("currentTime", fields.currentTime)
+                .put("currentTimeZone", fields.currentTimeZone)
+        }
     }
 }

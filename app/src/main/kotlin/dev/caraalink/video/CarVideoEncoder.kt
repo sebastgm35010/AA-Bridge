@@ -31,6 +31,7 @@ class CarVideoEncoder(
         private set
     @Volatile private var released = false
     @Volatile private var lastKeyFrameRequestAt = 0L
+    @Volatile private var emittedNonConfigFrame = false
 
     private fun baseFormat(): MediaFormat =
         MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -50,6 +51,7 @@ class CarVideoEncoder(
         } else {
             MediaCodecInfo.CodecProfileLevel.AVCLevel31
         }
+        val qtiCandidate = isQualcommEncoder(codec.name) && !qtiLowLatencyDisabled
         val format = baseFormat().apply {
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
             setInteger(MediaFormat.KEY_LEVEL, targetLevel)
@@ -61,8 +63,12 @@ class CarVideoEncoder(
             ) {
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
-            // No KEY_PRIORITY / KEY_OPERATING_RATE / QTI low-latency: 1.2.0 added them and two users' encoders
-            // then never output a frame, so the car hung on initializing. 1.1.1 ran without them.
+            if (qtiCandidate) {
+                // Keep Qualcomm C2 encoders out of 4-frame batching/background priority; protected by 2.5s failsafe below.
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_LATENCY, 1)
+                setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
+            }
         }
         val callback = object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
@@ -77,6 +83,7 @@ class CarVideoEncoder(
                         buf.get(bytes)
                         val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                         val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                        if (!isConfig) emittedNonConfigFrame = true
                         if (isConfig) {
                             parseSpsProfileAndLevel(bytes)?.let { (profile, level) ->
                                 log("encoder SPS: profile_idc=$profile level_idc=$level")
@@ -100,8 +107,10 @@ class CarVideoEncoder(
         }
         val handler = Handler(thread.looper)
         codec.setCallback(callback, handler)
+        var appliedQtiLowLatency = false
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            appliedQtiLowLatency = qtiCandidate
         } catch (e: Exception) {
             // Preserve Baseline + Level cap when CBR/low-latency hints are rejected; only fall back to bare baseFormat if needed.
             log("encoder configure with hints failed, retrying level-capped format: $e")
@@ -122,7 +131,16 @@ class CarVideoEncoder(
         }
         inputSurface = codec.createInputSurface()
         codec.start()
-        log("encoder started: ${codec.name} ${width}x$height ${fps}fps ${bitRate}bps")
+        if (appliedQtiLowLatency) {
+            handler.postDelayed({
+                if (!released && !emittedNonConfigFrame) {
+                    log("QTI low-latency produced no frame in ${FIRST_FRAME_TIMEOUT_MS}ms -- disabling for next restart")
+                    qtiLowLatencyDisabled = true
+                    requestKeyFrame(force = true)
+                }
+            }, FIRST_FRAME_TIMEOUT_MS)
+        }
+        log("encoder started: ${codec.name} ${width}x$height ${fps}fps ${bitRate}bps qtiLowLatency=$appliedQtiLowLatency")
     }
 
     fun requestKeyFrame(force: Boolean = false) {
@@ -144,6 +162,11 @@ class CarVideoEncoder(
 
     companion object {
         private const val KEYFRAME_REQUEST_MIN_INTERVAL_MS = 700L
+        private const val FIRST_FRAME_TIMEOUT_MS = 2_500L
+        @Volatile internal var qtiLowLatencyDisabled = false
+
+        internal fun isQualcommEncoder(codecName: String): Boolean =
+            codecName.contains("qti", ignoreCase = true) || codecName.contains("qcom", ignoreCase = true)
 
         /** Extracts H.264 SPS (profile_idc, level_idc) from an Annex-B codec config buffer, or null if absent. */
         internal fun parseSpsProfileAndLevel(annexB: ByteArray): Pair<Int, Int>? {

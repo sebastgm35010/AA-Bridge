@@ -291,14 +291,11 @@ class CarSession(
         val dReq = frameRequests - req
         logger.log("stats 5s: requests=$dReq sent=${framesSent - sent} encoded=${framesEncoded - enc} " +
             "queued=${pullQueue.size} pending=$pendingRequests | ${dev.caraalink.diagnostics.PerfStats.summary()}")
-        if (dataStream != null && dReq == 0L && lastFrameRequestAtMs > 0L) {
-            val stalledSec = (SystemClock.elapsedRealtime() - lastFrameRequestAtMs) / 1000L
-            if (stalledSec >= 10L && stalledSec / 10L > pullStallLoggedAtSec) {
-                pullStallLoggedAtSec = stalledSec / 10L
-                logger.log("pull stream stalled (${stalledSec}s with 0 requests from head unit)")
-            }
-        } else {
-            pullStallLoggedAtSec = 0L
+        val stalledMs = if (lastFrameRequestAtMs > 0L) SystemClock.elapsedRealtime() - lastFrameRequestAtMs else 0L
+        if (dReq == 0L && pullStreamStalled(released, dataStream != null, frameRequests, stalledMs)) {
+            logger.log("Mirror watchdog: pull stream stalled (${stalledMs / 1000L}s with 0 requests from head unit) -- restarting session")
+            transport?.stop("watchdog: mirror pull stalled")
+            return
         }
         statsAt = Triple(frameRequests, framesSent, framesEncoded)
     }
@@ -679,10 +676,19 @@ class CarSession(
         private const val NOT_RESPONDING_RETRY_MS = 5_000L
 
         private const val LOST_SERVER_MS = 30_000L
+        internal const val PULL_STALL_TIMEOUT_MS = 10_000L
+
+        internal fun pullStreamStalled(
+            released: Boolean,
+            hasDataStream: Boolean,
+            frameRequests: Long,
+            stalledMs: Long,
+            timeoutMs: Long = PULL_STALL_TIMEOUT_MS,
+        ): Boolean = !released && hasDataStream && frameRequests > 0L && stalledMs >= timeoutMs
 
         internal fun safeEncoderBitrate(carBitRate: Int, userBitRateKbps: Int): Int {
             if (carBitRate > 0) {
-                val capped = (carBitRate * 85L / 100L).toInt()
+                val capped = (carBitRate * 80L / 100L).toInt()
                 return capped.coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)
             }
             return (userBitRateKbps * 1000).coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)

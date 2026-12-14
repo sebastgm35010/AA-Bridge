@@ -36,6 +36,8 @@ class PxcChannel(
         val kind = channelOf.remove(stream.localId)
         if (kind == P2C_CHANNEL && p2cStream === stream) {
             p2cStream = null
+            awaitingHeartbeatReply = false
+            lastHeartbeatSentAtMs = 0L
             stopHeartbeat()
         }
     }
@@ -43,6 +45,8 @@ class PxcChannel(
     private var heartbeat: Thread? = null
     @Volatile private var p2cStream: MirrorStream? = null
     @Volatile private var lastP2cReplyAtMs = 0L
+    @Volatile private var lastHeartbeatSentAtMs = 0L
+    @Volatile private var awaitingHeartbeatReply = false
     @Volatile private var heartbeatsSent = 0
 
     /** Sends a phone-to-car request on the P2C channel; false if it isn't open. */
@@ -61,21 +65,25 @@ class PxcChannel(
     private fun startHeartbeat(stream: MirrorStream) {
         heartbeat?.interrupt()
         lastP2cReplyAtMs = clockMs()
+        lastHeartbeatSentAtMs = 0L
+        awaitingHeartbeatReply = false
         heartbeatsSent = 0
         heartbeat = Thread({
             try {
                 while (!stream.closed) {
                     val now = clockMs()
-                    if (isHeartbeatTimedOut(now, lastP2cReplyAtMs, heartbeatsSent)) {
+                    if (isHeartbeatTimedOut(now, lastP2cReplyAtMs, heartbeatsSent, awaitingReply = awaitingHeartbeatReply)) {
                         logger.log("PXC P2C heartbeat timeout (${now - lastP2cReplyAtMs}ms without reply after $heartbeatsSent heartbeats)")
                         onHeartbeatTimeout()
                         break
                     }
-                    if (shouldSendHeartbeat(stream)) {
-                        stream.write(head(HEARTBEAT, ByteArray(0), 0))
+                    if (!awaitingHeartbeatReply && shouldSendHeartbeat(stream) && now - lastHeartbeatSentAtMs >= HEARTBEAT_INTERVAL_MS) {
+                        awaitingHeartbeatReply = true
+                        lastHeartbeatSentAtMs = now
                         heartbeatsSent++
+                        stream.write(head(HEARTBEAT, ByteArray(0), 0))
                     }
-                    Thread.sleep(1000)
+                    Thread.sleep(HEARTBEAT_POLL_MS)
                 }
             } catch (_: InterruptedException) {
             }
@@ -140,6 +148,7 @@ class PxcChannel(
         if (kind == P2C_CHANNEL) {
             // Replies to our requests; never answer these.
             lastP2cReplyAtMs = clockMs()
+            awaitingHeartbeatReply = false
             if (cmd != HEARTBEAT + 1) logger.log("PXC P2C reply 0x${hex(cmd)} len=${body.size}" + preview(body))
             return
         }
@@ -197,6 +206,8 @@ class PxcChannel(
         private const val DEFAULT_PREVIEW_LIMIT = 300
         private const val CLIENT_INFO_PREVIEW_LIMIT = 4096
         internal const val HEARTBEAT_ACK_TIMEOUT_MS = 8_000L
+        private const val HEARTBEAT_INTERVAL_MS = 2_000L
+        private const val HEARTBEAT_POLL_MS = 1_000L
 
         /** Avoid piling up stale heartbeats when the head unit's P2C stream is backed up. */
         internal fun shouldSendHeartbeat(stream: MirrorStream): Boolean = !stream.closed && stream.backlogBytes() == 0
@@ -207,6 +218,9 @@ class PxcChannel(
             lastReplyAtMs: Long,
             heartbeatsSent: Int,
             timeoutMs: Long = HEARTBEAT_ACK_TIMEOUT_MS,
-        ): Boolean = heartbeatsSent >= 3 && lastReplyAtMs > 0L && (nowMs - lastReplyAtMs) >= timeoutMs
+            awaitingReply: Boolean = false,
+        ): Boolean = (heartbeatsSent >= 3 || (heartbeatsSent >= 1 && awaitingReply)) &&
+            lastReplyAtMs > 0L &&
+            (nowMs - lastReplyAtMs) >= timeoutMs
     }
 }
